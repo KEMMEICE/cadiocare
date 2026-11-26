@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Clock,
+  FileText,
   HeartPulse,
   UserCheck,
 } from 'lucide-react';
@@ -28,11 +29,63 @@ export interface SelectedVisitPatient {
   visitStatus: string;
 }
 
+export interface TemplateFieldItem {
+  id: string;
+  label: string;
+  keyName: string;
+  type: 'number' | 'select' | 'boolean' | 'multiselect' | 'text';
+  required: boolean;
+  unit?: string;
+  options?: string[];
+}
+
+export interface AdminMedicalTemplate {
+  id: string;
+  code: string;
+  name: string;
+  version: string;
+  updated?: string;
+  status: 'Đang áp dụng' | 'Bản nháp' | 'Lưu trữ';
+  targetGroup?: string;
+  aiModelsLinked?: string[];
+  fields?: TemplateFieldItem[];
+}
+
 interface PatientVisitPanelProps {
   patient: SelectedVisitPatient;
   doctorName?: string;
   onBack: () => void;
 }
+
+const TEMPLATES_STORAGE_KEY = 'cadiocare_medical_templates';
+
+const FALLBACK_ACTIVE_TEMPLATES: AdminMedicalTemplate[] = [
+  {
+    id: 'tpl-01',
+    code: 'HF-OUTPATIENT-V2',
+    name: 'Mẫu Bệnh Án Ngoại Trú Suy Tim Chuyên Sâu',
+    version: 'v2.4',
+    status: 'Đang áp dụng',
+    fields: [
+      { id: 'f1', label: 'Chỉ số LVEF', keyName: 'lvef_percent', type: 'number', required: true, unit: '%' },
+      { id: 'f2', label: 'Phân độ NYHA', keyName: 'nyha_class', type: 'select', required: true, options: ['NYHA I', 'NYHA II', 'NYHA III', 'NYHA IV'] },
+      { id: 'f3', label: 'Huyết áp tư thế (Nằm/Ngồi -> Đứng)', keyName: 'orthostatic_bp', type: 'text', required: false, unit: 'mmHg' },
+      { id: 'f4', label: 'Đánh giá hội chứng Frailty', keyName: 'frailty_status', type: 'select', required: false, options: ['Không Frailty', 'Tiền Frailty', 'Frailty vừa', 'Frailty nặng'] },
+    ],
+  },
+  {
+    id: 'tpl-02',
+    code: 'HF-DISCHARGE-SUMMARY',
+    name: 'Mẫu Tóm Tắt Hồ Sơ Ra Viện & Hướng Dẫn Điều Trị',
+    version: 'v1.8',
+    status: 'Đang áp dụng',
+    fields: [
+      { id: 'd1', label: 'Kiểu hình suy tim', keyName: 'hf_phenotype', type: 'select', required: true, options: ['HFrEF (EF ≤40%)', 'HFmrEF (EF 41–49%)', 'HFpEF (EF ≥50%)'] },
+      { id: 'd2', label: 'Cân nặng ổn định lúc ra viện', keyName: 'discharge_weight_kg', type: 'number', required: true, unit: 'kg' },
+      { id: 'd3', label: 'Phác đồ 4 trụ cột & Lợi tiểu', keyName: 'gdmt_regimen_notes', type: 'text', required: true },
+    ],
+  },
+];
 
 export default function PatientVisitPanel({
   patient,
@@ -44,7 +97,39 @@ export default function PatientVisitPanel({
   const [clinicalNote, setClinicalNote] = useState('');
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
 
-  const loadSharedData = () => {
+  // Mẫu bệnh án đồng bộ từ Admin (6.3)
+  const [activeTemplates, setActiveTemplates] = useState<AdminMedicalTemplate[]>(FALLBACK_ACTIVE_TEMPLATES);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(FALLBACK_ACTIVE_TEMPLATES[0].id);
+  const [templateValues, setTemplateValues] = useState<Record<string, string | string[]>>({});
+
+  const loadTemplatesFromAdmin = useCallback(() => {
+    try {
+      const raw = localStorage.getItem(TEMPLATES_STORAGE_KEY);
+      if (raw) {
+        const parsed: AdminMedicalTemplate[] = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const applied = parsed.filter((t) => t.status === 'Đang áp dụng');
+          if (applied.length > 0) {
+            setActiveTemplates(applied);
+            setSelectedTemplateId((prevId) =>
+              applied.some((item) => item.id === prevId) ? prevId : applied[0].id
+            );
+            return;
+          }
+        }
+      }
+      setActiveTemplates(FALLBACK_ACTIVE_TEMPLATES);
+      setSelectedTemplateId((prevId) =>
+        FALLBACK_ACTIVE_TEMPLATES.some((item) => item.id === prevId)
+          ? prevId
+          : FALLBACK_ACTIVE_TEMPLATES[0].id
+      );
+    } catch (err) {
+      console.error('Lỗi đọc mẫu bệnh án từ Admin:', err);
+    }
+  }, []);
+
+  const loadSharedData = useCallback(() => {
     try {
       const rawVitals = localStorage.getItem(STORAGE_KEYS.VITALS);
       const allVitals: PatientVitalSubmission[] = rawVitals ? JSON.parse(rawVitals) : [];
@@ -56,10 +141,12 @@ export default function PatientVisitPanel({
     } catch (err) {
       console.error('Lỗi đọc dữ liệu từ cadiocareStorage:', err);
     }
-  };
+  }, [patient.patientCode]);
 
   useEffect(() => {
     loadSharedData();
+    loadTemplatesFromAdmin();
+
     appendAuditLog({
       actor: doctorName,
       role: 'DOCTOR',
@@ -68,9 +155,39 @@ export default function PatientVisitPanel({
       detail: `Bệnh nhân ${patient.fullName} (${patient.patientCode}) • ${patient.efType} (LVEF ${patient.lvef}%) • ${patient.nyha}`,
     });
 
-    window.addEventListener('cadiocare-storage-updated', loadSharedData);
-    return () => window.removeEventListener('cadiocare-storage-updated', loadSharedData);
-  }, [patient.patientCode]);
+    const handleSync = () => {
+      loadSharedData();
+      loadTemplatesFromAdmin();
+    };
+
+    window.addEventListener('cadiocare-storage-updated', handleSync);
+    window.addEventListener('storage', handleSync);
+    return () => {
+      window.removeEventListener('cadiocare-storage-updated', handleSync);
+      window.removeEventListener('storage', handleSync);
+    };
+  }, [patient.patientCode, doctorName, loadSharedData, loadTemplatesFromAdmin]);
+
+  const currentTemplate =
+    activeTemplates.find((t) => t.id === selectedTemplateId) || activeTemplates[0];
+
+  const handleTemplateChange = (templateId: string) => {
+    setSelectedTemplateId(templateId);
+    setTemplateValues({});
+  };
+
+  const handleFieldValueChange = (keyName: string, value: string) => {
+    setTemplateValues((prev) => ({ ...prev, [keyName]: value }));
+  };
+
+  const handleToggleMultiSelect = (keyName: string, option: string) => {
+    setTemplateValues((prev) => {
+      const currentArr = Array.isArray(prev[keyName]) ? (prev[keyName] as string[]) : [];
+      const exists = currentArr.includes(option);
+      const nextArr = exists ? currentArr.filter((item) => item !== option) : [...currentArr, option];
+      return { ...prev, [keyName]: nextArr };
+    });
+  };
 
   const handleAcknowledgeAlert = (alertId: string) => {
     acknowledgeAlertInStorage(alertId, doctorName);
@@ -82,16 +199,35 @@ export default function PatientVisitPanel({
     e.preventDefault();
     if (!clinicalNote.trim()) return;
 
+    const filledSummary = (currentTemplate?.fields || [])
+      .map((f) => {
+        const val = templateValues[f.keyName];
+        if (Array.isArray(val) && val.length > 0) return `${f.label}: ${val.join(', ')}`;
+        if (typeof val === 'string' && val.trim()) {
+          return `${f.label}: ${val.trim()}${f.unit ? ` ${f.unit}` : ''}`;
+        }
+        return null;
+      })
+      .filter(Boolean)
+      .join(' | ');
+
+    const templateInfo = currentTemplate
+      ? `[Mẫu ${currentTemplate.code} ${currentTemplate.version}]`
+      : '';
+
     appendAuditLog({
       actor: doctorName,
       role: 'DOCTOR',
       bpcCode: '1.4 / 4.1',
       action: 'Ghi nhận nhận định khám & hướng xử trí',
-      detail: `${patient.patientCode}: ${clinicalNote.trim()}`,
+      detail: `${patient.patientCode} ${templateInfo}${filledSummary ? ` (${filledSummary})` : ''}: ${clinicalNote.trim()}`,
     });
 
     setClinicalNote('');
-    setSavedBanner('Đã lưu ghi chú lâm sàng vào lượt khám và Nhật ký hoạt động.');
+    setTemplateValues({});
+    setSavedBanner(
+      `Đã lưu ghi chú lâm sàng${currentTemplate ? ` theo mẫu ${currentTemplate.code}` : ''} vào lượt khám và Nhật ký hoạt động.`
+    );
   };
 
   return (
@@ -244,12 +380,111 @@ export default function PatientVisitPanel({
             </h3>
           </div>
 
+          {/* Chọn mẫu bệnh án đang áp dụng từ Admin (6.3) */}
+          <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                <FileText className="h-3.5 w-3.5 text-indigo-600" />
+                <span>Mẫu bệnh án chuẩn (6.3)</span>
+              </label>
+              {currentTemplate && (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                  {currentTemplate.version} • {currentTemplate.status}
+                </span>
+              )}
+            </div>
+
+            <select
+              value={currentTemplate?.id || ''}
+              onChange={(e) => handleTemplateChange(e.target.value)}
+              className="w-full rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 focus:border-blue-500 focus:outline-none cursor-pointer"
+            >
+              {activeTemplates.map((tpl) => (
+                <option key={tpl.id} value={tpl.id}>
+                  [{tpl.code}] {tpl.name} ({tpl.version})
+                </option>
+              ))}
+            </select>
+
+            {currentTemplate?.targetGroup && (
+              <p className="text-[11px] text-slate-500">Đối tượng: {currentTemplate.targetGroup}</p>
+            )}
+
+            {/* Render các trường cấu hình của mẫu */}
+            {currentTemplate?.fields && currentTemplate.fields.length > 0 && (
+              <div className="space-y-2.5 pt-2 border-t border-indigo-100">
+                {currentTemplate.fields.map((field) => {
+                  const val = templateValues[field.keyName];
+
+                  return (
+                    <div key={field.id} className="space-y-1">
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        {field.label}
+                        {field.required && <span className="text-rose-500 ml-0.5">*</span>}
+                        {field.unit && (
+                          <span className="ml-1 text-[10px] font-normal text-slate-400">
+                            ({field.unit})
+                          </span>
+                        )}
+                      </label>
+
+                      {field.type === 'select' ? (
+                        <select
+                          value={typeof val === 'string' ? val : ''}
+                          onChange={(e) => handleFieldValueChange(field.keyName, e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                        >
+                          <option value="">-- Chọn giá trị --</option>
+                          {(field.options || []).map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : field.type === 'multiselect' ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(field.options || []).map((opt) => {
+                            const selectedList = Array.isArray(val) ? val : [];
+                            const isSelected = selectedList.includes(opt);
+                            return (
+                              <button
+                                key={opt}
+                                type="button"
+                                onClick={() => handleToggleMultiSelect(field.keyName, opt)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                {isSelected ? '✓ ' : '+ '}
+                                {opt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <input
+                          type={field.type === 'number' ? 'number' : 'text'}
+                          value={typeof val === 'string' ? val : ''}
+                          onChange={(e) => handleFieldValueChange(field.keyName, e.target.value)}
+                          placeholder={`Nhập ${field.label.toLowerCase()}...`}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
               Đánh giá lâm sàng, diễn biến suy tim & chỉ định xử trí
             </label>
             <textarea
-              rows={5}
+              rows={4}
               required
               value={clinicalNote}
               onChange={(e) => setClinicalNote(e.target.value)}

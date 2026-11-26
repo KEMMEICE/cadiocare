@@ -1,0 +1,947 @@
+import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import {
+  KeyRound,
+  Lock,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Unlock,
+  UserCheck,
+  UserPlus,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { appendAuditLog, notifyStorageUpdated } from '../utils/cadiocareStorage';
+
+export type UserRole = 'ADMIN' | 'DOCTOR' | 'NURSE' | 'PATIENT';
+export type AccountStatus = 'Hoạt động' | 'Bị khóa' | 'Chờ duyệt';
+
+export interface ManagedUser {
+  id: string;
+  username: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  departmentOrCode: string; // Khoa/Đơn vị hoặc Mã BN (VD: BN-2026-0891)
+  status: AccountStatus;
+  source?: 'LOCAL' | 'BACKEND_PATIENT';
+  password?: string; // Dùng cho bản demo local/mock; thực tế nên hash ở backend
+}
+
+export interface PendingRegistrationItem {
+  id: string;
+  username: string;
+  fullName: string;
+  email: string;
+  requestedRole: UserRole;
+  requestedDeptOrCode?: string;
+  createdAt: string;
+  note?: string;
+}
+
+export interface PasswordResetRequestItem {
+  id: string;
+  username: string;
+  fullName: string;
+  email: string;
+  contactInfo?: string;
+  reason?: string;
+  requestedAt: string;
+  status: 'PENDING' | 'RESOLVED';
+}
+
+export const STORAGE_ADMIN_USERS = 'cadiocare_admin_users';
+export const STORAGE_PENDING_REGISTRATIONS = 'cadiocare_pending_registrations';
+export const STORAGE_PASSWORD_RESET_REQUESTS = 'cadiocare_password_reset_requests';
+export const STORAGE_LOCKED_USERS = 'cadiocare_locked_users';
+export const STORAGE_PASSWORD_OVERRIDES = 'cadiocare_password_overrides';
+
+const API_BASE_URL = 'https://cadiocare-2.onrender.com';
+
+const INITIAL_USERS: ManagedUser[] = [
+  {
+    id: 'usr-admin-1',
+    username: 'minhquantran2006',
+    fullName: 'minhquantran2006',
+    email: 'minhquantran2006@cadiocare.local',
+    role: 'ADMIN',
+    departmentOrCode: 'Phòng Công nghệ Thông tin',
+    status: 'Hoạt động',
+    source: 'LOCAL',
+  },
+  {
+    id: 'usr-doc-1',
+    username: 'minhquantran06',
+    fullName: 'minhquantran06',
+    email: 'minhquantran06@cadiocare.local',
+    role: 'DOCTOR',
+    departmentOrCode: 'Khoa Tim Mạch',
+    status: 'Hoạt động',
+    source: 'LOCAL',
+  },
+];
+
+const INITIAL_PENDING_REGS: PendingRegistrationItem[] = [
+  {
+    id: 'reg-101',
+    username: 'bs.nguyenthilan',
+    fullName: 'BS.CKI Nguyễn Thị Lan',
+    email: 'lan.nt@cadiocare.local',
+    requestedRole: 'DOCTOR',
+    requestedDeptOrCode: 'Khoa Tim Mạch',
+    createdAt: '26/11/2026 09:40',
+    note: 'Đăng ký tài khoản bác sĩ khám chuyên khoa suy tim',
+  },
+];
+
+const INITIAL_RESET_REQUESTS: PasswordResetRequestItem[] = [
+  {
+    id: 'rst-201',
+    username: 'BN-2026-0891',
+    fullName: 'Trần Văn Mạnh',
+    email: 'manh.tv@cadiocare.local',
+    contactInfo: '0912 345 678',
+    reason: 'Quên mật khẩu đăng nhập cổng theo dõi ngoại trú',
+    requestedAt: '26/11/2026 10:15',
+    status: 'PENDING',
+  },
+];
+
+function getLockedSetFromStorage(): Set<string> {
+  try {
+    const raw = localStorage.getItem(STORAGE_LOCKED_USERS);
+    const list = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(list) ? list.map((x) => String(x).trim().toLowerCase()) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeLockedUsersList(userList: ManagedUser[]) {
+  try {
+    const lockedUsernames = userList
+      .filter((u) => u.status === 'Bị khóa')
+      .map((u) => u.username.trim().toLowerCase());
+    localStorage.setItem(STORAGE_LOCKED_USERS, JSON.stringify(lockedUsernames));
+  } catch (err) {
+    console.error('Lỗi lưu danh sách tài khoản bị khóa:', err);
+  }
+}
+
+function normalizeRole(rawRole: unknown): UserRole {
+  const upper = String(rawRole || 'PATIENT').toUpperCase();
+  if (upper === 'ADMIN') return 'ADMIN';
+  if (upper === 'DOCTOR') return 'DOCTOR';
+  if (upper === 'NURSE' || upper === 'STAFF') return 'NURSE';
+  return 'PATIENT';
+}
+
+function mapRawPatientToManagedUser(p: any, idx: number, lockedSet: Set<string>): ManagedUser | null {
+  if (!p || typeof p !== 'object') return null;
+  const patientCode = String(p.patientCode ?? p.patient_code ?? p.code ?? '').trim();
+  const username = String(p.username ?? p.user_name ?? patientCode ?? p.email ?? '').trim();
+  if (!username && !patientCode) return null;
+
+  const finalUsername = username || patientCode;
+  const fullName = String(p.fullName ?? p.full_name ?? p.name ?? finalUsername).trim();
+  const statusUpper = String(p.status ?? '').toUpperCase();
+  const isLocked =
+    lockedSet.has(finalUsername.toLowerCase()) ||
+    Boolean(p.isLocked ?? p.is_locked) ||
+    statusUpper === 'LOCKED' ||
+    statusUpper === 'BỊ KHÓA';
+
+  return {
+    id: String(p.id ?? p._id ?? `be-pt-${idx}-${finalUsername}`),
+    username: finalUsername,
+    fullName,
+    email: String(
+      p.email ?? `${(patientCode || finalUsername).toString().toLowerCase()}@patient.cadiocare.local`
+    ),
+    role: normalizeRole(p.role || 'PATIENT'),
+    departmentOrCode: patientCode ? `Mã BN: ${patientCode}` : String(p.department || 'Theo dõi ngoại trú Suy tim'),
+    status: isLocked ? 'Bị khóa' : 'Hoạt động',
+    source: 'BACKEND_PATIENT',
+  };
+}
+
+// Hàm lấy tài khoản bệnh nhân từ Backend (có fallback nếu endpoint chưa bật hoặc offline)
+async function fetchBackendPatientAccounts(lockedSet: Set<string>): Promise<ManagedUser[]> {
+  const token = localStorage.getItem('access_token');
+  const headers: HeadersInit = {
+    Accept: 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  const endpoints = ['/api/patients', '/api/users?role=PATIENT', '/api/auth/users'];
+
+  for (const path of endpoints) {
+    try {
+      const res = await fetch(`${API_BASE_URL}${path}`, { headers });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const rawList = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.patients)
+        ? data.patients
+        : Array.isArray(data?.users)
+        ? data.users
+        : Array.isArray(data?.data)
+        ? data.data
+        : [];
+
+      const mapped = rawList
+        .map((item: any, idx: number) => mapRawPatientToManagedUser(item, idx, lockedSet))
+        .filter((u: ManagedUser | null): u is ManagedUser => {
+          if (!u) return false;
+          if (path === '/api/auth/users') return u.role === 'PATIENT';
+          return true;
+        });
+
+      if (mapped.length > 0) {
+        return mapped;
+      }
+    } catch {
+      // Thử endpoint kế tiếp
+    }
+  }
+
+  return [
+    {
+      id: 'be-pt-0891',
+      username: 'BN-2026-0891',
+      fullName: 'Trần Văn Mạnh',
+      email: 'bn.0891@cadiocare.local',
+      role: 'PATIENT',
+      departmentOrCode: 'Mã BN: BN-2026-0891',
+      status: lockedSet.has('bn-2026-0891') ? 'Bị khóa' : 'Hoạt động',
+      source: 'BACKEND_PATIENT',
+    },
+    {
+      id: 'be-pt-0642',
+      username: 'BN-2026-0642',
+      fullName: 'Lê Thị Hòa',
+      email: 'bn.0642@cadiocare.local',
+      role: 'PATIENT',
+      departmentOrCode: 'Mã BN: BN-2026-0642',
+      status: lockedSet.has('bn-2026-0642') ? 'Bị khóa' : 'Hoạt động',
+      source: 'BACKEND_PATIENT',
+    },
+  ];
+}
+
+export default function AdminUserManagement() {
+  const [users, setUsers] = useState<ManagedUser[]>(() => {
+    const lockedSet = getLockedSetFromStorage();
+    try {
+      const raw = localStorage.getItem(STORAGE_ADMIN_USERS);
+      if (raw) {
+        const parsed: ManagedUser[] = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.map((u) =>
+            lockedSet.has(u.username.trim().toLowerCase()) ? { ...u, status: 'Bị khóa' } : u
+          );
+        }
+      }
+    } catch (e) {
+      console.error('Lỗi đọc danh sách người dùng:', e);
+    }
+    const seeded = INITIAL_USERS.map((u) =>
+      lockedSet.has(u.username.trim().toLowerCase()) ? { ...u, status: 'Bị khóa' as AccountStatus } : u
+    );
+    localStorage.setItem(STORAGE_ADMIN_USERS, JSON.stringify(seeded));
+    return seeded;
+  });
+
+  const [pendingRegs, setPendingRegs] = useState<PendingRegistrationItem[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_PENDING_REGISTRATIONS);
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    localStorage.setItem(STORAGE_PENDING_REGISTRATIONS, JSON.stringify(INITIAL_PENDING_REGS));
+    return INITIAL_PENDING_REGS;
+  });
+
+  const [resetRequests, setResetRequests] = useState<PasswordResetRequestItem[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_PASSWORD_RESET_REQUESTS);
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    localStorage.setItem(STORAGE_PASSWORD_RESET_REQUESTS, JSON.stringify(INITIAL_RESET_REQUESTS));
+    return INITIAL_RESET_REQUESTS;
+  });
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'ALL' | UserRole>('ALL');
+  const [loadingPatients, setLoadingPatients] = useState(false);
+  const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+
+  // Modal cấp quyền cho yêu cầu đăng ký mới
+  const [approvingReg, setApprovingReg] = useState<PendingRegistrationItem | null>(null);
+  const [grantRole, setGrantRole] = useState<UserRole>('DOCTOR');
+  const [grantDeptOrCode, setGrantDeptOrCode] = useState('Khoa Tim Mạch');
+
+  // Modal đổi mật khẩu (quên mật khẩu / Admin đặt lại)
+  const [passwordTargetUser, setPasswordTargetUser] = useState<ManagedUser | null>(null);
+  const [activeResetReqId, setActiveResetReqId] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+
+  const syncStorage = useCallback(
+    (
+      nextUsers: ManagedUser[],
+      nextRegs: PendingRegistrationItem[],
+      nextResets: PasswordResetRequestItem[]
+    ) => {
+      localStorage.setItem(STORAGE_ADMIN_USERS, JSON.stringify(nextUsers));
+      writeLockedUsersList(nextUsers);
+      localStorage.setItem(STORAGE_PENDING_REGISTRATIONS, JSON.stringify(nextRegs));
+      localStorage.setItem(STORAGE_PASSWORD_RESET_REQUESTS, JSON.stringify(nextResets));
+      notifyStorageUpdated();
+    },
+    []
+  );
+
+  // Đồng bộ tài khoản bệnh nhân từ Backend
+  const loadBackendPatients = useCallback(async () => {
+    setLoadingPatients(true);
+    const lockedSet = getLockedSetFromStorage();
+    const backendPatients = await fetchBackendPatientAccounts(lockedSet);
+
+    setUsers((prev) => {
+      const nonBackend = prev
+        .filter((u) => u.source !== 'BACKEND_PATIENT')
+        .map((u) =>
+          lockedSet.has(u.username.trim().toLowerCase()) ? { ...u, status: 'Bị khóa' as AccountStatus } : u
+        );
+      const existingKeys = new Set(nonBackend.map((u) => u.username.toLowerCase()));
+      const mergedPatients = backendPatients.filter(
+        (bp) => !existingKeys.has(bp.username.toLowerCase())
+      );
+      const next = [...nonBackend, ...mergedPatients];
+      localStorage.setItem(STORAGE_ADMIN_USERS, JSON.stringify(next));
+      writeLockedUsersList(next);
+      notifyStorageUpdated();
+      return next;
+    });
+
+    setLoadingPatients(false);
+  }, []);
+
+  useEffect(() => {
+    loadBackendPatients();
+    const handleStorageSync = () => {
+      const lockedSet = getLockedSetFromStorage();
+      try {
+        const rUsers = localStorage.getItem(STORAGE_ADMIN_USERS);
+        const rRegs = localStorage.getItem(STORAGE_PENDING_REGISTRATIONS);
+        const rResets = localStorage.getItem(STORAGE_PASSWORD_RESET_REQUESTS);
+        if (rUsers) {
+          const parsedUsers: ManagedUser[] = JSON.parse(rUsers);
+          setUsers(
+            parsedUsers.map((u) =>
+              lockedSet.has(u.username.trim().toLowerCase()) ? { ...u, status: 'Bị khóa' } : u
+            )
+          );
+        }
+        if (rRegs) setPendingRegs(JSON.parse(rRegs));
+        if (rResets) setResetRequests(JSON.parse(rResets));
+      } catch {}
+    };
+    window.addEventListener('cadiocare-storage-updated', handleStorageSync);
+    window.addEventListener('storage', handleStorageSync);
+    return () => {
+      window.removeEventListener('cadiocare-storage-updated', handleStorageSync);
+      window.removeEventListener('storage', handleStorageSync);
+    };
+  }, [loadBackendPatients]);
+
+  // Cấp quyền & tạo tài khoản chính thức từ yêu cầu đăng ký
+  const handleConfirmGrantPermission = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!approvingReg) return;
+
+    const token = localStorage.getItem('access_token');
+    try {
+      await fetch(`${API_BASE_URL}/api/admin/users/approve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          registrationId: approvingReg.id,
+          username: approvingReg.username,
+          email: approvingReg.email,
+          role: grantRole,
+          departmentOrCode: grantDeptOrCode.trim() || 'Chưa phân công',
+        }),
+      });
+    } catch {
+      // Vẫn lưu cục bộ nếu backend chưa có route này
+    }
+
+    const createdUser: ManagedUser = {
+      id: `usr-${Date.now()}`,
+      username: approvingReg.username,
+      fullName: approvingReg.fullName,
+      email: approvingReg.email,
+      role: grantRole,
+      departmentOrCode: grantDeptOrCode.trim() || 'Chưa phân công',
+      status: 'Hoạt động',
+      source: 'LOCAL',
+    };
+
+    const nextUsers = [createdUser, ...users];
+    const nextRegs = pendingRegs.filter((item) => item.id !== approvingReg.id);
+
+    setUsers(nextUsers);
+    setPendingRegs(nextRegs);
+    syncStorage(nextUsers, nextRegs, resetRequests);
+
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.1 / 6.2',
+      action: 'Cấp quyền & kích hoạt tài khoản đăng ký mới',
+      detail: `${createdUser.username} (${createdUser.fullName}) • Role: ${grantRole} • ${createdUser.departmentOrCode}`,
+    });
+
+    setBannerMsg(`Đã cấp quyền ${grantRole} và kích hoạt tài khoản cho ${createdUser.fullName}.`);
+    setApprovingReg(null);
+  };
+
+  // Từ chối yêu cầu đăng ký
+  const handleRejectRegistration = (reg: PendingRegistrationItem) => {
+    const nextRegs = pendingRegs.filter((item) => item.id !== reg.id);
+    setPendingRegs(nextRegs);
+    syncStorage(users, nextRegs, resetRequests);
+
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.1',
+      action: 'Từ chối yêu cầu đăng ký tài khoản',
+      detail: `${reg.username} (${reg.email})`,
+    });
+
+    setBannerMsg(`Đã từ chối yêu cầu đăng ký của ${reg.fullName}.`);
+  };
+
+  // Mở modal đổi mật khẩu cho tài khoản (hoặc xử lý yêu cầu quên mật khẩu)
+  const openPasswordModal = (user: ManagedUser, resetReqId: string | null = null) => {
+    setPasswordTargetUser(user);
+    setActiveResetReqId(resetReqId);
+    setNewPassword('');
+  };
+
+  const handleSaveNewPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passwordTargetUser || newPassword.trim().length < 6) return;
+
+    const cleanPassword = newPassword.trim();
+    const unameKey = passwordTargetUser.username.trim().toLowerCase();
+
+    // Lưu mật khẩu mới theo username để trang Đăng nhập kiểm tra
+    try {
+      const rawOverrides = localStorage.getItem(STORAGE_PASSWORD_OVERRIDES);
+      const overrides = rawOverrides ? JSON.parse(rawOverrides) : {};
+      overrides[unameKey] = cleanPassword;
+      localStorage.setItem(STORAGE_PASSWORD_OVERRIDES, JSON.stringify(overrides));
+    } catch (err) {
+      console.error('Lỗi lưu mật khẩu ghi đè:', err);
+    }
+
+    const token = localStorage.getItem('access_token');
+    try {
+      await fetch(
+        `${API_BASE_URL}/api/admin/users/${encodeURIComponent(passwordTargetUser.id)}/reset-password`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            username: passwordTargetUser.username,
+            newPassword: cleanPassword,
+          }),
+        }
+      );
+    } catch {
+      // Vẫn lưu cục bộ nếu backend chưa có route này
+    }
+
+    const nextUsers = users.map((u) =>
+      u.id === passwordTargetUser.id ? { ...u, password: cleanPassword } : u
+    );
+    const nextResets = activeResetReqId
+      ? resetRequests.map((r) =>
+          r.id === activeResetReqId ? { ...r, status: 'RESOLVED' as const } : r
+        )
+      : resetRequests;
+
+    setUsers(nextUsers);
+    setResetRequests(nextResets);
+    syncStorage(nextUsers, pendingRegs, nextResets);
+
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.1',
+      action: 'Admin đổi / đặt lại mật khẩu tài khoản',
+      detail: `Tài khoản ${passwordTargetUser.username} (${passwordTargetUser.fullName})`,
+    });
+
+    setBannerMsg(`Đã cập nhật mật khẩu mới cho tài khoản ${passwordTargetUser.username}.`);
+    setPasswordTargetUser(null);
+    setActiveResetReqId(null);
+    setNewPassword('');
+  };
+
+  // Khóa / mở khóa tài khoản + ghi đồng bộ STORAGE_LOCKED_USERS + gọi API backend nếu có
+  const handleToggleLock = async (user: ManagedUser) => {
+    const nextStatus: AccountStatus = user.status === 'Hoạt động' ? 'Bị khóa' : 'Hoạt động';
+    const nextUsers = users.map((u) => (u.id === user.id ? { ...u, status: nextStatus } : u));
+
+    setUsers(nextUsers);
+    syncStorage(nextUsers, pendingRegs, resetRequests);
+
+    const token = localStorage.getItem('access_token');
+    try {
+      await fetch(`${API_BASE_URL}/api/admin/users/${encodeURIComponent(user.username)}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          isActive: nextStatus === 'Hoạt động',
+          status: nextStatus,
+        }),
+      });
+    } catch {
+      // Bỏ qua nếu backend chưa có route này
+    }
+
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.1',
+      action: nextStatus === 'Bị khóa' ? 'Khóa tài khoản' : 'Mở khóa tài khoản',
+      detail: `${user.username} (${user.role})`,
+    });
+
+    setBannerMsg(
+      `Đã ${nextStatus === 'Bị khóa' ? 'khóa' : 'mở khóa'} tài khoản ${user.username}.`
+    );
+  };
+
+  const pendingResetCount = resetRequests.filter((r) => r.status === 'PENDING').length;
+
+  const filteredUsers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return users.filter((u) => {
+      const matchRole = roleFilter === 'ALL' || u.role === roleFilter;
+      const matchQuery =
+        !q ||
+        u.username.toLowerCase().includes(q) ||
+        u.fullName.toLowerCase().includes(q) ||
+        u.email.toLowerCase().includes(q) ||
+        u.departmentOrCode.toLowerCase().includes(q);
+      return matchRole && matchQuery;
+    });
+  }, [users, searchQuery, roleFilter]);
+
+  return (
+    <div className="space-y-5 text-slate-100">
+      {bannerMsg && (
+        <div className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs font-semibold text-emerald-300">
+          <span>{bannerMsg}</span>
+          <button type="button" onClick={() => setBannerMsg(null)} className="cursor-pointer">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* 1. Hàng chờ cấp quyền cho tài khoản mới đăng ký */}
+      {pendingRegs.length > 0 && (
+        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-300">
+              <UserPlus className="h-4 w-4" />
+              <span>Tài khoản mới đăng ký chờ Admin cấp quyền ({pendingRegs.length})</span>
+            </div>
+            <span className="text-[11px] text-slate-400">Chỉ kích hoạt sau khi Admin cấp quyền</span>
+          </div>
+
+          <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-slate-900/80">
+            {pendingRegs.map((reg) => (
+              <div
+                key={reg.id}
+                className="flex flex-wrap items-center justify-between gap-3 p-3.5 text-xs"
+              >
+                <div>
+                  <div className="font-bold text-white">
+                    {reg.fullName}{' '}
+                    <span className="font-mono text-indigo-400">({reg.username})</span>
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {reg.email} • Đề xuất vai trò: <strong>{reg.requestedRole}</strong> • {reg.createdAt}
+                  </div>
+                  {reg.note && <div className="text-[11px] text-amber-200/80 mt-0.5">{reg.note}</div>}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setApprovingReg(reg);
+                      setGrantRole(reg.requestedRole);
+                      setGrantDeptOrCode(reg.requestedDeptOrCode || 'Khoa Tim Mạch');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-500 cursor-pointer"
+                  >
+                    <UserCheck className="h-3.5 w-3.5" />
+                    <span>Cấp quyền & Tạo tài khoản</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRejectRegistration(reg)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                  >
+                    <XCircle className="h-3.5 w-3.5" />
+                    <span>Từ chối</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 2. Yêu cầu hỗ trợ quên mật khẩu cần Admin đổi */}
+      {pendingResetCount > 0 && (
+        <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/5 p-4 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-indigo-300">
+            <KeyRound className="h-4 w-4" />
+            <span>Yêu cầu hỗ trợ quên mật khẩu ({pendingResetCount} chờ xử lý tại Admin)</span>
+          </div>
+
+          <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-slate-900/80">
+            {resetRequests
+              .filter((r) => r.status === 'PENDING')
+              .map((req) => {
+                const matchedUser =
+                  users.find(
+                    (u) =>
+                      u.username.toLowerCase() === req.username.toLowerCase() ||
+                      u.email.toLowerCase() === req.email.toLowerCase()
+                  ) || {
+                    id: `usr-reset-${req.id}`,
+                    username: req.username,
+                    fullName: req.fullName,
+                    email: req.email,
+                    role: 'PATIENT' as UserRole,
+                    departmentOrCode: req.username,
+                    status: 'Hoạt động' as AccountStatus,
+                  };
+
+                return (
+                  <div
+                    key={req.id}
+                    className="flex flex-wrap items-center justify-between gap-3 p-3.5 text-xs"
+                  >
+                    <div>
+                      <div className="font-bold text-white">
+                        {req.fullName} <span className="font-mono text-indigo-400">({req.username})</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        {req.email} {req.contactInfo ? `• SĐT: ${req.contactInfo}` : ''} • {req.requestedAt}
+                      </div>
+                      {req.reason && <div className="text-[11px] text-slate-300 mt-0.5">{req.reason}</div>}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openPasswordModal(matchedUser, req.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-500 cursor-pointer"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      <span>Đổi mật khẩu ngay</span>
+                    </button>
+                  </div>
+                );
+              })}
+          </div>
+        </div>
+      )}
+
+      {/* 3. Thanh tìm kiếm, lọc vai trò (bao gồm PATIENT từ backend) & nút đồng bộ */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-[260px]">
+          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Tìm kiếm tài khoản, họ tên, mã BN, email..."
+            className="w-full rounded-xl border border-slate-700/80 bg-slate-900/90 pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={loadBackendPatients}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
+            title="Đồng bộ tài khoản bệnh nhân từ Backend"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingPatients ? 'animate-spin' : ''}`} />
+            <span>Tải BN từ Backend</span>
+          </button>
+
+          <select
+            value={roleFilter}
+            onChange={(e) => setRoleFilter(e.target.value as 'ALL' | UserRole)}
+            className="rounded-xl border border-slate-700/80 bg-slate-900/90 px-3.5 py-2.5 text-xs font-semibold text-white focus:border-indigo-500 focus:outline-none cursor-pointer"
+          >
+            <option value="ALL">Tất cả vai trò</option>
+            <option value="ADMIN">ADMIN</option>
+            <option value="DOCTOR">DOCTOR</option>
+            <option value="NURSE">NURSE</option>
+            <option value="PATIENT">PATIENT (Bệnh nhân)</option>
+          </select>
+        </div>
+      </div>
+
+      {/* 4. Bảng danh sách tài khoản (gồm ADMIN, DOCTOR, NURSE và PATIENT từ backend) */}
+      <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/60">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-800 bg-slate-900 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <tr>
+                <th className="px-5 py-3.5">Tài khoản & Họ tên</th>
+                <th className="px-4 py-3.5">Vai trò (Role)</th>
+                <th className="px-4 py-3.5">Khoa / Đơn vị / Mã BN</th>
+                <th className="px-4 py-3.5">Trạng thái</th>
+                <th className="px-5 py-3.5 text-right">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80">
+              {filteredUsers.map((u) => (
+                <tr key={u.id} className="hover:bg-slate-800/40 transition-colors">
+                  <td className="px-5 py-4">
+                    <div className="font-bold text-sm text-white flex items-center gap-2">
+                      <span>{u.fullName}</span>
+                      {u.source === 'BACKEND_PATIENT' && (
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 border border-sky-500/30">
+                          Backend BN
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {u.username} • {u.email}
+                    </div>
+                  </td>
+                  <td className="px-4 py-4">
+                    <span
+                      className={`rounded-md px-2.5 py-1 text-[10px] font-bold ${
+                        u.role === 'ADMIN'
+                          ? 'bg-purple-600/30 text-purple-300 border border-purple-500/40'
+                          : u.role === 'DOCTOR'
+                          ? 'bg-blue-600/30 text-blue-300 border border-blue-500/40'
+                          : u.role === 'NURSE'
+                          ? 'bg-amber-600/30 text-amber-300 border border-amber-500/40'
+                          : 'bg-teal-600/30 text-teal-300 border border-teal-500/40'
+                      }`}
+                    >
+                      {u.role}
+                    </span>
+                  </td>
+                  <td className="px-4 py-4 text-slate-300">{u.departmentOrCode}</td>
+                  <td className="px-4 py-4">
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                        u.status === 'Hoạt động'
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                      }`}
+                    >
+                      {u.status}
+                    </span>
+                  </td>
+                  <td className="px-5 py-4 text-right">
+                    <div className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openPasswordModal(u, null)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-amber-300 hover:bg-slate-700 cursor-pointer"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        <span>Đổi mật khẩu</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleLock(u)}
+                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer ${
+                          u.status === 'Hoạt động'
+                            ? 'bg-rose-600 text-white hover:bg-rose-500'
+                            : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                        }`}
+                      >
+                        {u.status === 'Hoạt động' ? (
+                          <>
+                            <Lock className="h-3.5 w-3.5" />
+                            <span>Khóa tài khoản</span>
+                          </>
+                        ) : (
+                          <>
+                            <Unlock className="h-3.5 w-3.5" />
+                            <span>Mở khóa</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Modal Cấp quyền & Tạo tài khoản từ yêu cầu đăng ký */}
+      {approvingReg && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-5 w-5 text-emerald-400" />
+                <h3 className="text-sm font-bold text-white">Cấp Quyền & Tạo Tài Khoản</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setApprovingReg(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmGrantPermission} className="space-y-3">
+              <div className="rounded-xl bg-slate-800/70 p-3 text-slate-300">
+                <div><strong>Họ tên:</strong> {approvingReg.fullName}</div>
+                <div><strong>Tên đăng nhập:</strong> {approvingReg.username}</div>
+                <div><strong>Email:</strong> {approvingReg.email}</div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Cấp vai trò (Role)</label>
+                <select
+                  value={grantRole}
+                  onChange={(e) => setGrantRole(e.target.value as UserRole)}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white"
+                >
+                  <option value="DOCTOR">DOCTOR (Bác sĩ)</option>
+                  <option value="NURSE">NURSE (Y tá / Tiếp đón)</option>
+                  <option value="PATIENT">PATIENT (Bệnh nhân)</option>
+                  <option value="ADMIN">ADMIN (Quản trị hệ thống)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">
+                  {grantRole === 'PATIENT' ? 'Mã bệnh nhân liên kết' : 'Khoa / Đơn vị'}
+                </label>
+                <input
+                  type="text"
+                  value={grantDeptOrCode}
+                  onChange={(e) => setGrantDeptOrCode(e.target.value)}
+                  placeholder={grantRole === 'PATIENT' ? 'VD: Mã BN: BN-2026-0891' : 'VD: Khoa Tim Mạch'}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setApprovingReg(null)}
+                  className="rounded-xl border border-slate-700 px-4 py-2 font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-emerald-600 px-4 py-2 font-bold text-white hover:bg-emerald-500 cursor-pointer"
+                >
+                  Xác nhận cấp quyền
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Đổi mật khẩu cho người dùng khi quên mật khẩu */}
+      {passwordTargetUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-5 w-5 text-amber-400" />
+                <h3 className="text-sm font-bold text-white">
+                  Đổi Mật Khẩu — {passwordTargetUser.username}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPasswordTargetUser(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveNewPassword} className="space-y-3">
+              <p className="text-slate-400">
+                Đặt lại mật khẩu cho tài khoản <strong>{passwordTargetUser.fullName}</strong> ({passwordTargetUser.email}) sau khi xác minh yêu cầu quên mật khẩu.
+              </p>
+
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">
+                  Mật khẩu mới (tối thiểu 6 ký tự) *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Nhập mật khẩu mới..."
+                  className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPasswordTargetUser(null)}
+                  className="rounded-xl border border-slate-700 px-4 py-2 font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-amber-600 px-4 py-2 font-bold text-white hover:bg-amber-500 cursor-pointer"
+                >
+                  Lưu mật khẩu mới
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

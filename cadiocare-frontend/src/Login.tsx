@@ -1,9 +1,93 @@
 import React, { useState } from 'react';
-import { HeartPulse, Lock, User, ShieldAlert, ArrowRight } from 'lucide-react';
+import {
+  HeartPulse,
+  Lock,
+  User,
+  ShieldAlert,
+  ArrowRight,
+  KeyRound,
+  X,
+  CheckCircle2,
+} from 'lucide-react';
 
 interface LoginProps {
   onLoginSuccess: (token: string, role: string, username: string) => void;
   onSwitchToRegister?: () => void;
+}
+
+const LOCKED_USERS_STORAGE_KEY = 'cadiocare_locked_users';
+const ADMIN_USERS_STORAGE_KEY = 'cadiocare_admin_users';
+const PASSWORD_OVERRIDES_STORAGE_KEY = 'cadiocare_password_overrides';
+const PASSWORD_RESET_REQUESTS_STORAGE_KEY = 'cadiocare_password_reset_requests';
+
+function emitStorageUpdated() {
+  try {
+    window.dispatchEvent(new Event('cadiocare-storage-updated'));
+  } catch {}
+}
+
+function isUserLockedInAdmin(usernameInput: string): boolean {
+  const normalized = usernameInput.trim().toLowerCase();
+  if (!normalized) return false;
+
+  try {
+    const rawAdminUsers = localStorage.getItem(ADMIN_USERS_STORAGE_KEY);
+    if (rawAdminUsers) {
+      const adminUsers = JSON.parse(rawAdminUsers);
+      if (Array.isArray(adminUsers)) {
+        const matched = adminUsers.find(
+          (u: any) => String(u?.username || '').trim().toLowerCase() === normalized
+        );
+        if (matched) {
+          return matched.status === 'Bị khóa';
+        }
+      }
+    }
+  } catch {}
+
+  try {
+    const rawLocked = localStorage.getItem(LOCKED_USERS_STORAGE_KEY);
+    if (!rawLocked) return false;
+    const lockedList: string[] = JSON.parse(rawLocked);
+    if (!Array.isArray(lockedList)) return false;
+    return lockedList.some((item) => String(item).trim().toLowerCase() === normalized);
+  } catch {
+    return false;
+  }
+}
+
+function findAdminManagedUser(usernameInput: string): any | null {
+  const normalized = usernameInput.trim().toLowerCase();
+  if (!normalized) return null;
+  try {
+    const raw = localStorage.getItem(ADMIN_USERS_STORAGE_KEY);
+    if (!raw) return null;
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return null;
+    return (
+      list.find(
+        (u: any) =>
+          String(u?.username || '').trim().toLowerCase() === normalized ||
+          String(u?.email || '').trim().toLowerCase() === normalized
+      ) || null
+    );
+  } catch {
+    return null;
+  }
+}
+
+function getPasswordOverride(usernameInput: string): string | null {
+  const normalized = usernameInput.trim().toLowerCase();
+  if (!normalized) return null;
+  try {
+    const raw = localStorage.getItem(PASSWORD_OVERRIDES_STORAGE_KEY);
+    if (!raw) return null;
+    const overrides: Record<string, string> = JSON.parse(raw);
+    const matchedKey = Object.keys(overrides).find((k) => k.trim().toLowerCase() === normalized);
+    return matchedKey ? overrides[matchedKey] : null;
+  } catch {
+    return null;
+  }
 }
 
 export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps) {
@@ -12,19 +96,74 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // State modal gửi yêu cầu hỗ trợ quên mật khẩu tới Admin
+  const [showForgotModal, setShowForgotModal] = useState(false);
+  const [forgotUsername, setForgotUsername] = useState('');
+  const [forgotFullName, setForgotFullName] = useState('');
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotContact, setForgotContact] = useState('');
+  const [forgotReason, setForgotReason] = useState('Quên mật khẩu đăng nhập hệ thống Cadiocare');
+  const [forgotSuccess, setForgotSuccess] = useState<string | null>(null);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setErrorMessage(null);
 
+    const trimmedUsername = username.trim();
+    const managedUser = findAdminManagedUser(trimmedUsername);
+    const effectiveCheckName = managedUser?.username || trimmedUsername;
+
+    if (isUserLockedInAdmin(trimmedUsername) || isUserLockedInAdmin(effectiveCheckName)) {
+      localStorage.removeItem('access_token');
+      localStorage.removeItem('user_role');
+      localStorage.removeItem('username');
+      setErrorMessage(
+        'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT để mở khóa.'
+      );
+      setLoading(false);
+      return;
+    }
+
+    // Kiểm tra mật khẩu mới nếu Admin đã đổi mật khẩu cho tài khoản này
+    const overriddenPass =
+      getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
+
+    if (overriddenPass !== null) {
+      if (password !== overriddenPass) {
+        setErrorMessage(
+          'Mật khẩu không chính xác (tài khoản này đã được Admin cập nhật mật khẩu mới).'
+        );
+        setLoading(false);
+        return;
+      }
+
+      const finalUsername = managedUser?.username || trimmedUsername;
+      const finalRole = managedUser?.role || localStorage.getItem('user_role') || 'DOCTOR';
+      const token = `admin_reset_session_${Date.now()}`;
+
+      localStorage.setItem('access_token', token);
+      localStorage.setItem('user_role', finalRole);
+      localStorage.setItem('username', finalUsername);
+      if (managedUser?.departmentOrCode?.startsWith('Mã BN:')) {
+        localStorage.setItem(
+          'patient_code',
+          managedUser.departmentOrCode.replace('Mã BN:', '').trim()
+        );
+      }
+
+      onLoginSuccess(token, finalRole, finalUsername);
+      setLoading(false);
+      return;
+    }
+
     try {
-      // 1. Cố gắng gọi API đăng nhập tới Backend FastAPI
       const response = await fetch('https://cadiocare-2.onrender.com/api/auth/login', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username: trimmedUsername, password }),
       });
 
       const data = await response.json();
@@ -33,25 +172,42 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
         throw new Error(data.detail || 'Đăng nhập thất bại. Vui lòng kiểm tra lại thông tin.');
       }
 
-      // Lấy role trực tiếp từ database do Backend trả về
-      const finalRole = data.role || 'DOCTOR';
+      const effectiveUsername = data.username || trimmedUsername;
+      if (isUserLockedInAdmin(effectiveUsername) || isUserLockedInAdmin(trimmedUsername)) {
+        localStorage.removeItem('access_token');
+        localStorage.removeItem('user_role');
+        localStorage.removeItem('username');
+        setErrorMessage(
+          'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
+        );
+        return;
+      }
 
-      // Lưu Token vào localStorage để duy trì phiên làm việc
+      const finalRole = data.role || managedUser?.role || 'DOCTOR';
+
       localStorage.setItem('access_token', data.access_token);
       localStorage.setItem('user_role', finalRole);
-      localStorage.setItem('username', data.username || username);
+      localStorage.setItem('username', effectiveUsername);
 
-      // Gọi hàm chuyển hướng giao diện theo vai trò (role)
-      onLoginSuccess(data.access_token, finalRole, data.username || username);
-
+      onLoginSuccess(data.access_token, finalRole, effectiveUsername);
     } catch (err: any) {
-      // Đề phòng trường hợp Backend chưa bật hoặc chưa có API auth, ta cho phép bypass nhẹ nhàng khi demo đồ án
-      if (username.trim() === 'demo' || err.message.includes('Failed to fetch')) {
+      if (isUserLockedInAdmin(trimmedUsername) || isUserLockedInAdmin(effectiveCheckName)) {
+        localStorage.removeItem('access_token');
+        localStorage.removeItem('user_role');
+        localStorage.removeItem('username');
+        setErrorMessage(
+          'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
+        );
+        return;
+      }
+
+      if (trimmedUsername === 'demo' || err.message?.includes('Failed to fetch')) {
         const mockToken = 'mock_jwt_token_cadiocare_2026';
+        const fallbackRole = managedUser?.role || 'DOCTOR';
         localStorage.setItem('access_token', mockToken);
-        localStorage.setItem('user_role', 'DOCTOR');
-        localStorage.setItem('username', username || 'Người dùng Demo');
-        onLoginSuccess(mockToken, 'DOCTOR', username || 'Người dùng Demo');
+        localStorage.setItem('user_role', fallbackRole);
+        localStorage.setItem('username', trimmedUsername || 'Người dùng Demo');
+        onLoginSuccess(mockToken, fallbackRole, trimmedUsername || 'Người dùng Demo');
         return;
       }
 
@@ -61,17 +217,67 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
     }
   };
 
+  const handleSubmitForgotPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!forgotUsername.trim()) return;
+
+    const now = new Date();
+    const formattedTime = `${String(now.getDate()).padStart(2, '0')}/${String(
+      now.getMonth() + 1
+    ).padStart(2, '0')}/${now.getFullYear()} ${String(now.getHours()).padStart(2, '0')}:${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
+
+    const matched = findAdminManagedUser(forgotUsername.trim());
+    const newReq = {
+      id: `rst-${Date.now()}`,
+      username: forgotUsername.trim(),
+      fullName: forgotFullName.trim() || matched?.fullName || forgotUsername.trim(),
+      email:
+        forgotEmail.trim() ||
+        matched?.email ||
+        `${forgotUsername.trim().toLowerCase()}@cadiocare.local`,
+      contactInfo: forgotContact.trim() || undefined,
+      reason: forgotReason.trim() || 'Quên mật khẩu đăng nhập hệ thống',
+      requestedAt: formattedTime,
+      status: 'PENDING',
+    };
+
+    try {
+      const raw = localStorage.getItem(PASSWORD_RESET_REQUESTS_STORAGE_KEY);
+      const existing = raw ? JSON.parse(raw) : [];
+      const next = [newReq, ...(Array.isArray(existing) ? existing : [])];
+      localStorage.setItem(PASSWORD_RESET_REQUESTS_STORAGE_KEY, JSON.stringify(next));
+      emitStorageUpdated();
+    } catch (err) {
+      console.error('Lỗi gửi yêu cầu quên mật khẩu:', err);
+    }
+
+    setForgotSuccess(
+      `Đã gửi yêu cầu hỗ trợ quên mật khẩu cho tài khoản "${newReq.username}" tới Quản trị viên.`
+    );
+    setTimeout(() => {
+      setShowForgotModal(false);
+      setForgotSuccess(null);
+      setForgotUsername('');
+      setForgotFullName('');
+      setForgotEmail('');
+      setForgotContact('');
+    }, 1200);
+  };
+
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4 font-sans text-slate-100">
       <div className="w-full max-w-md space-y-6 rounded-3xl bg-slate-900 p-8 shadow-2xl border border-slate-800">
-        
         {/* Header Logo */}
         <div className="text-center space-y-2">
           <div className="inline-flex h-16 w-16 items-center justify-center rounded-2xl bg-red-600 text-white shadow-xl shadow-red-600/30 animate-pulse">
             <HeartPulse className="h-9 w-9" />
           </div>
           <h2 className="text-2xl font-extrabold tracking-wider text-white">CADIOCARE</h2>
-          <p className="text-xs text-slate-400">Hệ thống Quản lý & Giám sát Bệnh nhân Suy tim • BV Hữu Nghị</p>
+          <p className="text-xs text-slate-400">
+            Hệ thống Quản lý & Giám sát Bệnh nhân Suy tim • BV Hữu Nghị
+          </p>
         </div>
 
         {/* Thông báo lỗi nếu có */}
@@ -120,12 +326,23 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
 
           <div className="flex items-center justify-between text-xs text-slate-400">
             <label className="flex items-center space-x-2 cursor-pointer">
-              <input type="checkbox" className="rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-0" />
+              <input
+                type="checkbox"
+                className="rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-0"
+              />
               <span>Ghi nhớ phiên đăng nhập</span>
             </label>
-            <a href="#support" onClick={(e) => { e.preventDefault(); alert("Vui lòng liên hệ Quản trị viên CNTT (Phòng IT) để được hỗ trợ cấp lại mật khẩu!"); }} className="text-blue-400 hover:underline">
+            <button
+              type="button"
+              onClick={() => {
+                setForgotUsername(username);
+                setForgotSuccess(null);
+                setShowForgotModal(true);
+              }}
+              className="text-blue-400 hover:underline cursor-pointer"
+            >
               Quên mật khẩu?
-            </a>
+            </button>
           </div>
 
           <button
@@ -155,10 +372,119 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
         {/* Footer ghi chú đồ án */}
         <div className="border-t border-slate-800 pt-3 text-center text-[11px] text-slate-500">
           <p>Bảo mật đường truyền TLS 1.3 • Phân quyền RBAC 4 nhóm đối tượng</p>
-          <p className="mt-1 font-mono text-slate-600">Đồ án Tốt nghiệp Kỹ thuật Điện tử - Viễn thông</p>
+          <p className="mt-1 font-mono text-slate-600">
+            Đồ án Tốt nghiệp Kỹ thuật Điện tử - Viễn thông
+          </p>
         </div>
-
       </div>
+
+      {/* Modal Gửi yêu cầu hỗ trợ quên mật khẩu tới Admin */}
+      {showForgotModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-5 w-5 text-amber-400" />
+                <h3 className="text-sm font-bold text-white">Gửi Yêu Cầu Hỗ Trợ Quên Mật Khẩu</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowForgotModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {forgotSuccess ? (
+              <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-emerald-300 font-semibold">
+                <CheckCircle2 className="h-4 w-4 flex-shrink-0" />
+                <span>{forgotSuccess}</span>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitForgotPassword} className="space-y-3">
+                <p className="text-slate-400">
+                  Yêu cầu sẽ được chuyển trực tiếp tới khu vực <strong>Quản trị Người dùng (Admin)</strong> để xác minh và cấp lại mật khẩu mới.
+                </p>
+
+                <div>
+                  <label className="block font-semibold text-slate-300 mb-1">
+                    Tên đăng nhập / Mã BN *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={forgotUsername}
+                    onChange={(e) => setForgotUsername(e.target.value)}
+                    placeholder="VD: minhquantran06 hoặc BN-2026-0891"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-300 mb-1">Họ và tên</label>
+                  <input
+                    type="text"
+                    value={forgotFullName}
+                    onChange={(e) => setForgotFullName(e.target.value)}
+                    placeholder="Nhập họ tên của bạn..."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block font-semibold text-slate-300 mb-1">Email</label>
+                    <input
+                      type="email"
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="email@cadiocare.local"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-300 mb-1">Số điện thoại</label>
+                    <input
+                      type="text"
+                      value={forgotContact}
+                      onChange={(e) => setForgotContact(e.target.value)}
+                      placeholder="0912 345 678"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-300 mb-1">Lý do hỗ trợ</label>
+                  <input
+                    type="text"
+                    value={forgotReason}
+                    onChange={(e) => setForgotReason(e.target.value)}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-white focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowForgotModal(false)}
+                    className="rounded-xl border border-slate-700 px-4 py-2 font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-amber-600 px-4 py-2 font-bold text-white hover:bg-amber-500 cursor-pointer"
+                  >
+                    Gửi yêu cầu tới Admin
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

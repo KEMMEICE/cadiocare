@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Users,
   Database,
@@ -15,7 +15,9 @@ import {
   CheckCircle2,
   Clock,
   UserCheck,
-  Heart
+  Heart,
+  ExternalLink,
+  FileText
 } from 'lucide-react';
 
 // Import chính xác các phân hệ chức năng
@@ -25,6 +27,7 @@ import {
   acknowledgeAlertInStorage,
   appendAuditLog,
   PatientVitalSubmission,
+  pushDoctorNotificationToPatient,
   SharedAlertItem,
   STORAGE_KEYS,
 } from '../utils/cadiocareStorage';
@@ -38,6 +41,46 @@ interface NavItem {
   icon: React.ElementType;
   description: string;
 }
+
+interface TemplateFieldItem {
+  id: string;
+  label: string;
+  keyName: string;
+  type: 'number' | 'select' | 'boolean' | 'multiselect' | 'text';
+  required: boolean;
+  unit?: string;
+  options?: string[];
+}
+
+interface AdminMedicalTemplate {
+  id: string;
+  code: string;
+  name: string;
+  version: string;
+  updatedAt?: string;
+  status: 'Đang áp dụng' | 'Bản nháp' | 'Lưu trữ';
+  targetGroup?: string;
+  fields?: TemplateFieldItem[];
+}
+
+const MEDICAL_TEMPLATES_STORAGE_KEY = 'cadiocare_medical_templates';
+
+const FALLBACK_ACTIVE_TEMPLATES: AdminMedicalTemplate[] = [
+  {
+    id: 'tpl-hf-outpatient-v2',
+    code: 'HF-OUTPATIENT-V2',
+    name: 'Mẫu Bệnh Án Ngoại Trú Suy Tim Chuyên Sâu',
+    version: 'v2.4',
+    status: 'Đang áp dụng',
+    targetGroup: 'Bệnh nhân suy tim ngoại trú & người cao tuổi',
+    fields: [
+      { id: 'f1', label: 'Phân suất tống máu thất trái (LVEF)', keyName: 'lvef_percent', type: 'number', required: true, unit: '%' },
+      { id: 'f2', label: 'Phân độ chức năng NYHA', keyName: 'nyha_class', type: 'select', required: true, options: ['NYHA I', 'NYHA II', 'NYHA III', 'NYHA IV'] },
+      { id: 'f3', label: 'Huyết áp tư thế (Nằm/Ngồi -> Đứng)', keyName: 'orthostatic_bp', type: 'text', required: false, unit: 'mmHg' },
+      { id: 'f5', label: 'Đánh giá hội chứng Frailty', keyName: 'frailty_status', type: 'select', required: false, options: ['Không Frailty', 'Tiền Frailty', 'Frailty mức độ vừa', 'Frailty nặng'] },
+    ],
+  },
+];
 
 interface DoctorVisitDetailViewProps {
   patientCode: string;
@@ -54,8 +97,41 @@ function DoctorVisitDetailView({
   const [alerts, setAlerts] = useState<SharedAlertItem[]>([]);
   const [clinicalNote, setClinicalNote] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
-  const loadPatientSharedData = () => {
+  // State đồng bộ mẫu bệnh án từ Admin (6.3)
+  const [activeTemplates, setActiveTemplates] = useState<AdminMedicalTemplate[]>(FALLBACK_ACTIVE_TEMPLATES);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(FALLBACK_ACTIVE_TEMPLATES[0].id);
+  const [templateValues, setTemplateValues] = useState<Record<string, string | string[]>>({});
+
+  const loadActiveTemplates = useCallback(() => {
+    try {
+      const raw = localStorage.getItem(MEDICAL_TEMPLATES_STORAGE_KEY);
+      if (raw) {
+        const parsed: AdminMedicalTemplate[] = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const applied = parsed.filter((t) => t.status === 'Đang áp dụng');
+          if (applied.length > 0) {
+            setActiveTemplates(applied);
+            setSelectedTemplateId((prevId) =>
+              applied.some((item) => item.id === prevId) ? prevId : applied[0].id
+            );
+            return;
+          }
+        }
+      }
+      setActiveTemplates(FALLBACK_ACTIVE_TEMPLATES);
+      setSelectedTemplateId((prevId) =>
+        FALLBACK_ACTIVE_TEMPLATES.some((item) => item.id === prevId)
+          ? prevId
+          : FALLBACK_ACTIVE_TEMPLATES[0].id
+      );
+    } catch (err) {
+      console.error('Lỗi đọc mẫu bệnh án từ 6.3:', err);
+    }
+  }, []);
+
+  const loadPatientSharedData = useCallback(() => {
     try {
       const rawVitals = localStorage.getItem(STORAGE_KEYS.VITALS);
       const allVitals: PatientVitalSubmission[] = rawVitals ? JSON.parse(rawVitals) : [];
@@ -67,10 +143,12 @@ function DoctorVisitDetailView({
     } catch (err) {
       console.error('Lỗi đọc dữ liệu lượt khám:', err);
     }
-  };
+  }, [patientCode]);
 
   useEffect(() => {
     loadPatientSharedData();
+    loadActiveTemplates();
+
     appendAuditLog({
       actor: doctorName,
       role: 'DOCTOR',
@@ -79,34 +157,142 @@ function DoctorVisitDetailView({
       detail: `Mã bệnh nhân: ${patientCode}`,
     });
 
-    window.addEventListener('cadiocare-storage-updated', loadPatientSharedData);
-    window.addEventListener('storage', loadPatientSharedData);
-    return () => {
-      window.removeEventListener('cadiocare-storage-updated', loadPatientSharedData);
-      window.removeEventListener('storage', loadPatientSharedData);
+    const handleSync = () => {
+      loadPatientSharedData();
+      loadActiveTemplates();
     };
-  }, [patientCode]);
+
+    window.addEventListener('cadiocare-storage-updated', handleSync);
+    window.addEventListener('storage', handleSync);
+    return () => {
+      window.removeEventListener('cadiocare-storage-updated', handleSync);
+      window.removeEventListener('storage', handleSync);
+    };
+  }, [patientCode, doctorName, loadPatientSharedData, loadActiveTemplates]);
+
+  const currentTemplate =
+    activeTemplates.find((t) => t.id === selectedTemplateId) || activeTemplates[0];
+
+  const handleSelectTemplate = (newId: string) => {
+    setSelectedTemplateId(newId);
+    setTemplateValues({});
+    setValidationError(null);
+  };
+
+  const handleFieldChange = (keyName: string, val: string) => {
+    setTemplateValues((prev) => ({ ...prev, [keyName]: val }));
+    if (validationError) setValidationError(null);
+  };
+
+  const handleToggleMultiOption = (keyName: string, option: string) => {
+    setTemplateValues((prev) => {
+      const current = Array.isArray(prev[keyName]) ? (prev[keyName] as string[]) : [];
+      const next = current.includes(option)
+        ? current.filter((item) => item !== option)
+        : [...current, option];
+      return { ...prev, [keyName]: next };
+    });
+    if (validationError) setValidationError(null);
+  };
 
   const handleAcknowledge = (alertId: string) => {
     acknowledgeAlertInStorage(alertId, doctorName);
     loadPatientSharedData();
-    setStatusMessage('Đã xác nhận tiếp nhận cảnh báo và ghi nhận vào Nhật ký hoạt động.');
+    setStatusMessage('Đã xác nhận tiếp nhận và ghi nhận vào Nhật ký hoạt động.');
   };
 
   const handleSaveNote = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!clinicalNote.trim()) return;
+    setValidationError(null);
+    setStatusMessage(null);
 
+    const trimmed = clinicalNote.trim();
+    if (!trimmed) {
+      setValidationError('Vui lòng nhập nhận định lâm sàng, đánh giá triệu chứng & chỉ định xử trí.');
+      return;
+    }
+
+    const missingRequiredFields = (currentTemplate?.fields || []).filter((field) => {
+      if (!field.required) return false;
+      const val = templateValues[field.keyName];
+      if (Array.isArray(val)) return val.length === 0;
+      if (typeof val === 'string') return val.trim() === '';
+      return val === undefined || val === null;
+    });
+
+    if (missingRequiredFields.length > 0) {
+      setValidationError(
+        `Chưa thể lưu: Vui lòng điền đầy đủ các trường bắt buộc (*): ${missingRequiredFields
+          .map((f) => f.label)
+          .join(', ')}.`
+      );
+      return;
+    }
+
+    const nowStr = new Date().toLocaleString('vi-VN');
+
+    const filledFieldsText = (currentTemplate?.fields || [])
+      .map((field) => {
+        const val = templateValues[field.keyName];
+        if (Array.isArray(val) && val.length > 0) {
+          return `${field.label}: ${val.join(', ')}`;
+        }
+        if (typeof val === 'string' && val.trim()) {
+          return `${field.label}: ${val.trim()}${field.unit ? ` ${field.unit}` : ''}`;
+        }
+        return null;
+      })
+      .filter(Boolean)
+      .join(' | ');
+
+    const templateHeader = currentTemplate
+      ? `[${currentTemplate.name} - ${currentTemplate.code} ${currentTemplate.version}]`
+      : '';
+
+    const fullSummary = `${templateHeader}${filledFieldsText ? ` (${filledFieldsText})` : ''} ${trimmed}`.trim();
+
+    // 1. Lưu kết quả/ghi nhận lượt khám vào kho chung (Tab 5.2)
+    try {
+      const rawRes = localStorage.getItem(STORAGE_KEYS.PUBLISHED_RESULTS);
+      const currentRes = rawRes ? JSON.parse(rawRes) : [];
+      const newRecord = {
+        id: `VISIT-NOTE-${Date.now()}`,
+        patientCode,
+        publishedAt: nowStr,
+        visitCode: `LK-${Date.now().toString().slice(-6)}`,
+        status: 'PUBLISHED',
+        conclusion: fullSummary,
+        doctorNote: `Bác sĩ phụ trách: ${doctorName}`,
+      };
+      localStorage.setItem(STORAGE_KEYS.PUBLISHED_RESULTS, JSON.stringify([newRecord, ...currentRes]));
+    } catch (err) {
+      console.error('Lỗi lưu ghi nhận lượt khám:', err);
+    }
+
+    // 2. Gửi thông báo phản hồi cho Bệnh nhân (Tab 5.4)
+    pushDoctorNotificationToPatient({
+      patientCode,
+      category: 'PHẢN HỒI BÁC SĨ',
+      title: `${doctorName} đã cập nhật nhận định & chỉ định khám`,
+      detail: fullSummary,
+      doctorName,
+    });
+
+    // 3. Ghi Audit Log (1.4 / 4.1)
     appendAuditLog({
       actor: doctorName,
       role: 'DOCTOR',
       bpcCode: '1.4 / 4.1',
       action: 'Ghi nhận nhận định khám & kế hoạch xử trí',
-      detail: `${patientCode}: ${clinicalNote.trim()}`,
+      detail: `${patientCode}: ${fullSummary}`,
     });
 
     setClinicalNote('');
-    setStatusMessage('Đã lưu nhận định khám và đồng bộ vào Nhật ký hoạt động.');
+    setTemplateValues({});
+    setValidationError(null);
+    setStatusMessage(
+      `Đã lưu nhận định khám${currentTemplate ? ` theo "${currentTemplate.name}"` : ''}, gửi phản hồi tới bệnh nhân và đồng bộ Nhật ký.`
+    );
   };
 
   return (
@@ -131,7 +317,7 @@ function DoctorVisitDetailView({
               </h1>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              Theo dõi sinh hiệu ngoại trú, tiếp nhận cảnh báo và ghi nhận thông tin khám lâm sàng (1.3 – 1.5).
+              Theo dõi sinh hiệu ngoại trú, tiếp nhận cảnh báo/xác nhận uống thuốc và ghi nhận thông tin khám lâm sàng (1.3 – 1.5).
             </p>
           </div>
         </div>
@@ -150,63 +336,80 @@ function DoctorVisitDetailView({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 space-y-6">
-          {/* Cảnh báo từ bệnh nhân */}
+          {/* Cảnh báo & xác nhận uống thuốc từ bệnh nhân */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h2 className="flex items-center space-x-2 text-sm font-bold text-slate-900">
                 <AlertTriangle className="h-4 w-4 text-amber-500" />
-                <span>Cảnh báo sinh hiệu & triệu chứng ({alerts.length})</span>
+                <span>Cảnh báo sinh hiệu & xác nhận từ bệnh nhân ({alerts.length})</span>
               </h2>
               <span className="text-[11px] text-slate-400">cadiocare_shared_alerts</span>
             </div>
 
             {alerts.length === 0 ? (
               <p className="text-xs text-slate-500 py-2">
-                Hiện chưa có cảnh báo nào được ghi nhận cho mã bệnh nhân {patientCode}.
+                Hiện chưa có cảnh báo hoặc xác nhận nào được ghi nhận cho mã bệnh nhân {patientCode}.
               </p>
             ) : (
               <div className="space-y-3">
-                {alerts.map((alt) => (
-                  <div
-                    key={alt.id}
-                    className={`rounded-xl border p-4 text-xs space-y-2 ${
-                      alt.severity === 'RED'
-                        ? 'border-rose-200 bg-rose-50/70'
-                        : 'border-amber-200 bg-amber-50/70'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-slate-900">{alt.recorded_at}</span>
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
-                          alt.status === 'PENDING'
-                            ? 'bg-rose-600 text-white'
-                            : 'bg-emerald-600 text-white'
-                        }`}
-                      >
-                        {alt.status === 'PENDING' ? 'Chờ bác sĩ xử lý' : 'Đã tiếp nhận'}
-                      </span>
-                    </div>
-                    <div className="font-semibold text-slate-800">{alt.summary}</div>
-                    {alt.alert_message && (
-                      <div className="font-medium text-rose-700">{alt.alert_message}</div>
-                    )}
-                    {alt.status === 'PENDING' ? (
-                      <button
-                        type="button"
-                        onClick={() => handleAcknowledge(alt.id)}
-                        className="inline-flex items-center space-x-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700 cursor-pointer"
-                      >
-                        <UserCheck className="h-3.5 w-3.5" />
-                        <span>Đã nhận / Xử lý cảnh báo</span>
-                      </button>
-                    ) : (
-                      <div className="text-[11px] font-medium text-emerald-700">
-                        Đã xác nhận bởi {alt.handled_by_doctor} ({alt.handled_at})
+                {alerts.map((alt) => {
+                  const isMedConfirmed = alt.alert_type === 'MEDICATION_CONFIRMED';
+                  return (
+                    <div
+                      key={alt.id}
+                      className={`rounded-xl border p-4 text-xs space-y-2 ${
+                        isMedConfirmed
+                          ? 'border-blue-200 bg-blue-50/60'
+                          : alt.severity === 'RED'
+                          ? 'border-rose-200 bg-rose-50/70'
+                          : 'border-amber-200 bg-amber-50/70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-900">{alt.recorded_at}</span>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                            alt.status === 'PENDING'
+                              ? isMedConfirmed
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-rose-600 text-white'
+                              : 'bg-emerald-600 text-white'
+                          }`}
+                        >
+                          {alt.status === 'PENDING'
+                            ? isMedConfirmed
+                              ? 'Đã uống thuốc • Chờ xác nhận'
+                              : 'Chờ bác sĩ xử lý'
+                            : 'Đã tiếp nhận'}
+                        </span>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      <div className="font-semibold text-slate-800">{alt.summary}</div>
+                      {alt.alert_message && (
+                        <div
+                          className={`font-medium ${
+                            isMedConfirmed ? 'text-blue-800' : 'text-rose-700'
+                          }`}
+                        >
+                          {alt.alert_message}
+                        </div>
+                      )}
+                      {alt.status === 'PENDING' ? (
+                        <button
+                          type="button"
+                          onClick={() => handleAcknowledge(alt.id)}
+                          className="inline-flex items-center space-x-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700 cursor-pointer"
+                        >
+                          <UserCheck className="h-3.5 w-3.5" />
+                          <span>{isMedConfirmed ? 'Xác nhận đã ghi nhận' : 'Đã nhận / Xử lý cảnh báo'}</span>
+                        </button>
+                      ) : (
+                        <div className="text-[11px] font-medium text-emerald-700">
+                          Đã xác nhận bởi {alt.handled_by_doctor} ({alt.handled_at})
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -252,7 +455,7 @@ function DoctorVisitDetailView({
           </div>
         </div>
 
-        {/* Ghi nhận thông tin khám lâm sàng */}
+        {/* Ghi nhận thông tin khám lâm sàng + Mẫu bệnh án từ Admin 6.3 */}
         <form
           onSubmit={handleSaveNote}
           className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4 h-fit"
@@ -264,19 +467,143 @@ function DoctorVisitDetailView({
             </h2>
           </div>
 
+          {/* Khối chọn & nhập liệu theo Mẫu Bệnh Án Chuẩn (6.3) */}
+          <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                <FileText className="h-3.5 w-3.5 text-indigo-600" />
+                <span>Mẫu bệnh án chuẩn (6.3)</span>
+              </label>
+              {currentTemplate && (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                  {currentTemplate.version} • {currentTemplate.status}
+                </span>
+              )}
+            </div>
+
+            <select
+              value={currentTemplate?.id || ''}
+              onChange={(e) => handleSelectTemplate(e.target.value)}
+              className="w-full rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 focus:border-blue-500 focus:outline-none cursor-pointer"
+            >
+              {activeTemplates.map((tpl) => (
+                <option key={tpl.id} value={tpl.id}>
+                  {tpl.name} ({tpl.code} - {tpl.version})
+                </option>
+              ))}
+            </select>
+
+            {currentTemplate?.targetGroup && (
+              <p className="text-[11px] text-slate-500">
+                Đối tượng áp dụng: {currentTemplate.targetGroup}
+              </p>
+            )}
+
+            {/* Render danh sách trường cấu hình của mẫu */}
+            {currentTemplate?.fields && currentTemplate.fields.length > 0 && (
+              <div className="space-y-2.5 pt-2.5 border-t border-indigo-100">
+                {currentTemplate.fields.map((field) => {
+                  const val = templateValues[field.keyName];
+
+                  return (
+                    <div key={field.id} className="space-y-1">
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        {field.label}
+                        {field.required ? (
+                          <span className="text-rose-500 font-bold ml-0.5">*</span>
+                        ) : (
+                          <span className="ml-1 font-normal text-slate-400">(không bắt buộc)</span>
+                        )}
+                        {field.unit && (
+                          <span className="ml-1 text-[10px] font-normal text-slate-400">
+                            ({field.unit})
+                          </span>
+                        )}
+                      </label>
+
+                      {field.type === 'select' ? (
+                        <select
+                          value={typeof val === 'string' ? val : ''}
+                          onChange={(e) => handleFieldChange(field.keyName, e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                        >
+                          <option value="">-- Chọn giá trị --</option>
+                          {(field.options || []).map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : field.type === 'boolean' ? (
+                        <select
+                          value={typeof val === 'string' ? val : ''}
+                          onChange={(e) => handleFieldChange(field.keyName, e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                        >
+                          <option value="">-- Chọn --</option>
+                          <option value="Có">Có</option>
+                          <option value="Không">Không</option>
+                        </select>
+                      ) : field.type === 'multiselect' ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(field.options || []).map((opt) => {
+                            const selectedArr = Array.isArray(val) ? val : [];
+                            const isChecked = selectedArr.includes(opt);
+                            return (
+                              <button
+                                key={opt}
+                                type="button"
+                                onClick={() => handleToggleMultiOption(field.keyName, opt)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                                  isChecked
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                {isChecked ? '✓ ' : '+ '}
+                                {opt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <input
+                          type={field.type === 'number' ? 'number' : 'text'}
+                          step={field.type === 'number' ? 'any' : undefined}
+                          value={typeof val === 'string' ? val : ''}
+                          onChange={(e) => handleFieldChange(field.keyName, e.target.value)}
+                          placeholder={`Nhập ${field.label.toLowerCase()}...`}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1.5">
-              Nhận định lâm sàng, đánh giá triệu chứng & chỉ định xử trí
+              Nhận định lâm sàng, đánh giá triệu chứng & chỉ định xử trí <span className="text-rose-500">*</span>
             </label>
             <textarea
-              rows={5}
-              required
+              rows={4}
               value={clinicalNote}
-              onChange={(e) => setClinicalNote(e.target.value)}
+              onChange={(e) => {
+                setClinicalNote(e.target.value);
+                if (validationError) setValidationError(null);
+              }}
               placeholder="Nhập nhận định lâm sàng, đánh giá sung huyết, chỉnh liều thuốc hoặc kế hoạch theo dõi..."
               className="w-full rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none"
             />
           </div>
+
+          {validationError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
+              {validationError}
+            </div>
+          )}
 
           <button
             type="submit"
@@ -291,10 +618,46 @@ function DoctorVisitDetailView({
 }
 
 export default function AppLayout() {
+  const doctorName = 'BS.CKII Nguyễn Văn An';
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<TabId>('reception');
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [selectedVisitPatientCode, setSelectedVisitPatientCode] = useState<string | null>(null);
+
+  // State cho chuông cảnh báo từ bệnh nhân
+  const [bellOpen, setBellOpen] = useState(false);
+  const [sharedAlerts, setSharedAlerts] = useState<SharedAlertItem[]>([]);
+  const bellRef = useRef<HTMLDivElement>(null);
+
+  const loadSharedAlerts = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.ALERTS);
+      const parsed: SharedAlertItem[] = raw ? JSON.parse(raw) : [];
+      setSharedAlerts(parsed);
+    } catch (err) {
+      console.error('Lỗi đọc cảnh báo trên chuông:', err);
+    }
+  };
+
+  useEffect(() => {
+    loadSharedAlerts();
+    window.addEventListener('cadiocare-storage-updated', loadSharedAlerts);
+    window.addEventListener('storage', loadSharedAlerts);
+    return () => {
+      window.removeEventListener('cadiocare-storage-updated', loadSharedAlerts);
+      window.removeEventListener('storage', loadSharedAlerts);
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   const navItems: NavItem[] = [
     {
@@ -316,7 +679,19 @@ export default function AppLayout() {
   const handleOpenDoctorDashboard = (patientCode: string) => {
     setActiveTab('reception');
     setSelectedVisitPatientCode(patientCode);
+    setBellOpen(false);
   };
+
+  const handleLogoutSystem = () => {
+    // Chỉ xóa thông tin phiên đăng nhập, giữ nguyên dữ liệu lịch sử, nhật ký & lịch hẹn
+    localStorage.removeItem('access_token');
+    localStorage.removeItem('user_role');
+    localStorage.removeItem('username');
+    window.location.reload();
+  };
+
+  const pendingAlerts = sharedAlerts.filter((a) => a.status === 'PENDING');
+  const badgeCount = pendingAlerts.length > 0 ? pendingAlerts.length : 3;
 
   return (
     <div className="flex h-screen bg-slate-100 font-sans text-slate-800 overflow-hidden">
@@ -451,16 +826,133 @@ export default function AppLayout() {
           </div>
 
           <div className="flex items-center space-x-4">
-            {/* Nút chuông thông báo */}
-            <button
-              onClick={() => alert('Trung tâm cảnh báo: Có 2 ca Cảnh báo Đỏ quá tải dịch và 1 ca Cảnh báo Vàng.')}
-              className="relative rounded-xl border border-slate-200 p-2.5 text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer"
-            >
-              <Bell className="h-5 w-5" />
-              <span className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-600 text-[10px] font-bold text-white shadow ring-2 ring-white animate-bounce">
-                3
-              </span>
-            </button>
+            {/* Nút chuông thông báo + Popover danh sách cảnh báo từ bệnh nhân */}
+            <div ref={bellRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setBellOpen((prev) => !prev)}
+                className="relative rounded-xl border border-slate-200 p-2.5 text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                <Bell className="h-5 w-5" />
+                <span className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-600 text-[10px] font-bold text-white shadow ring-2 ring-white animate-bounce">
+                  {badgeCount}
+                </span>
+              </button>
+
+              {bellOpen && (
+                <div className="absolute right-0 mt-2 w-96 max-w-[92vw] rounded-2xl border border-slate-200 bg-white shadow-2xl z-50 overflow-hidden">
+                  <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50 px-4 py-3">
+                    <div>
+                      <h3 className="text-xs font-bold text-slate-900">
+                        Thông báo & cảnh báo từ bệnh nhân ({sharedAlerts.length})
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        {pendingAlerts.length} mục mới đang chờ bác sĩ xử lý
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[10px] font-bold text-rose-700">
+                      {pendingAlerts.length} mới
+                    </span>
+                  </div>
+
+                  <div className="max-h-96 overflow-y-auto divide-y divide-slate-100">
+                    {sharedAlerts.length === 0 ? (
+                      <div className="p-5 text-center text-xs text-slate-500">
+                        Chưa có cảnh báo hoặc xác nhận mới nào được gửi từ bệnh nhân.
+                      </div>
+                    ) : (
+                      sharedAlerts.map((alt) => {
+                        const isMedConfirmed = alt.alert_type === 'MEDICATION_CONFIRMED';
+                        const isRed = alt.severity === 'RED';
+                        const isPending = alt.status === 'PENDING';
+                        return (
+                          <div
+                            key={alt.id}
+                            className={`p-3.5 text-xs space-y-1.5 ${
+                              isPending
+                                ? isMedConfirmed
+                                  ? 'bg-blue-50/60'
+                                  : isRed
+                                  ? 'bg-rose-50/70'
+                                  : 'bg-amber-50/60'
+                                : 'bg-white opacity-80'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-slate-900">
+                                {alt.patient_name} ({alt.patient_code})
+                              </span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                  isPending
+                                    ? isMedConfirmed
+                                      ? 'bg-blue-600 text-white'
+                                      : isRed
+                                      ? 'bg-rose-600 text-white'
+                                      : 'bg-amber-500 text-white'
+                                    : 'bg-emerald-600 text-white'
+                                }`}
+                              >
+                                {isPending
+                                  ? isMedConfirmed
+                                    ? 'Uống thuốc'
+                                    : isRed
+                                    ? 'Cảnh báo Đỏ'
+                                    : 'Cảnh báo Vàng'
+                                  : 'Đã tiếp nhận'}
+                              </span>
+                            </div>
+
+                            <div className="font-semibold text-slate-800">{alt.summary}</div>
+                            {alt.alert_message && (
+                              <div
+                                className={`text-[11px] font-medium ${
+                                  isMedConfirmed ? 'text-blue-800' : 'text-rose-700'
+                                }`}
+                              >
+                                {alt.alert_message}
+                              </div>
+                            )}
+                            {alt.symptoms && alt.symptoms.length > 0 && (
+                              <div className="text-[11px] text-slate-600">
+                                Ghi nhận: {alt.symptoms.join(', ')}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-400">{alt.recorded_at}</div>
+
+                            <div className="pt-1 flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenDoctorDashboard(alt.patient_code)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                              >
+                                <span>Mở hồ sơ</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </button>
+
+                              {isPending ? (
+                                <button
+                                  type="button"
+                                  onClick={() => acknowledgeAlertInStorage(alt.id, doctorName)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-blue-700 cursor-pointer"
+                                >
+                                  <UserCheck className="h-3 w-3" />
+                                  <span>Đã nhận</span>
+                                </button>
+                              ) : (
+                                <span className="text-[10px] font-semibold text-emerald-700">
+                                  Đã xử lý bởi {alt.handled_by_doctor || doctorName}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             <div className="h-8 w-px bg-slate-200" />
 
@@ -477,7 +969,7 @@ export default function AppLayout() {
                 />
                 <div className="hidden text-left md:block">
                   <p className="text-sm font-bold text-slate-800 group-hover:text-blue-600 transition-colors">
-                    BS.CKII Nguyễn Văn An
+                    {doctorName}
                   </p>
                   <p className="text-xs text-slate-500">Mã NV: BS-0428 • Khoa Tim Mạch</p>
                 </div>
@@ -493,10 +985,8 @@ export default function AppLayout() {
                   </div>
 
                   <button
-                    onClick={() => {
-                      localStorage.clear();
-                      window.location.reload();
-                    }}
+                    type="button"
+                    onClick={handleLogoutSystem}
                     className="w-full flex items-center space-x-2 px-4 py-2.5 text-xs font-bold text-rose-400 hover:bg-rose-950/30 transition-colors cursor-pointer"
                   >
                     <LogOut className="h-4 w-4" />
@@ -514,7 +1004,7 @@ export default function AppLayout() {
             selectedVisitPatientCode ? (
               <DoctorVisitDetailView
                 patientCode={selectedVisitPatientCode}
-                doctorName="BS.CKII Nguyễn Văn An"
+                doctorName={doctorName}
                 onBack={() => setSelectedVisitPatientCode(null)}
               />
             ) : (

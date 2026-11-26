@@ -9,8 +9,11 @@ import {
   Clock
 } from 'lucide-react';
 import {
+  AppointmentItem,
   appendAuditLog,
+  notifyStorageUpdated,
   PatientVitalSubmission,
+  pushDoctorNotificationToPatient,
   STORAGE_KEYS,
 } from '../utils/cadiocareStorage';
 
@@ -33,6 +36,7 @@ export interface PatientRecord {
   doctorInCharge: string;
   lastUpdated: string;
   appointmentTime?: string; // Khung giờ hẹn (Bổ sung phục vụ Tiểu mục 1.2)
+  appointments?: AppointmentItem[]; // Lưu toàn bộ danh sách lịch hẹn của bệnh nhân
   latestVitals?: string; // Đồng bộ sinh hiệu từ Portal Bệnh nhân
 }
 
@@ -93,7 +97,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
   const [patients, setPatients] = useState<PatientRecord[]>(INITIAL_PATIENTS);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const [appointmentFilterOnly, setAppointmentFilterOnly] = useState<boolean>(false); // Bộ lọc Lịch hẹn hôm nay (1.2)
+  const [appointmentFilterOnly, setAppointmentFilterOnly] = useState<boolean>(false);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newFullName, setNewFullName] = useState('');
@@ -104,73 +108,129 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
   const [newLvef, setNewLvef] = useState('');
   const [newNyha, setNewNyha] = useState<NYHALevel>('II');
 
-  // Hàm đồng bộ dữ liệu sinh hiệu từ kho chung cadiocare_5_1_vitals (và tương thích patient_latest_vitals)
-  const loadPatientVitals = () => {
+  const syncSharedPatientData = () => {
     try {
+      const latestVitalsByCode = new Map<string, PatientVitalSubmission>();
       const sharedVitalsRaw = localStorage.getItem(STORAGE_KEYS.VITALS);
       if (sharedVitalsRaw) {
         const sharedVitals: PatientVitalSubmission[] = JSON.parse(sharedVitalsRaw);
-        if (Array.isArray(sharedVitals) && sharedVitals.length > 0) {
-          const latestByCode = new Map<string, PatientVitalSubmission>();
+        if (Array.isArray(sharedVitals)) {
           sharedVitals.forEach((item) => {
-            if (!latestByCode.has(item.patientCode)) {
-              latestByCode.set(item.patientCode, item);
+            if (!latestVitalsByCode.has(item.patientCode)) {
+              latestVitalsByCode.set(item.patientCode, item);
             }
           });
-
-          setPatients((prev) =>
-            prev.map((p) => {
-              const matched = latestByCode.get(p.patientCode);
-              if (!matched) return p;
-              const symptomText =
-                matched.symptoms && matched.symptoms.length > 0
-                  ? matched.symptoms.join(', ')
-                  : `Phù mức ${matched.edemaLevel}/5`;
-              return {
-                ...p,
-                lastUpdated: matched.recordedAt,
-                latestVitals: `Cân nặng: ${matched.weightKg} kg, HA: ${matched.systolicBp}/${matched.diastolicBp} mmHg | ${symptomText}`,
-              };
-            })
-          );
-          return;
         }
       }
 
-      // Fallback nếu có dữ liệu cũ ở khóa patient_latest_vitals
-      const savedVitals = localStorage.getItem('patient_latest_vitals');
-      if (savedVitals) {
-        const vitalsList = JSON.parse(savedVitals);
-        if (vitalsList && vitalsList.length > 0) {
-          const latest = vitalsList[0];
-          setPatients((prev) =>
-            prev.map((p) => {
-              if (p.patientCode === latest.patientCode) {
-                return {
-                  ...p,
-                  lastUpdated: latest.date,
-                  latestVitals: `Cân nặng: ${latest.weight}, HA: ${latest.bloodPressure} (${latest.dyspnea})`,
-                };
-              }
-              return p;
-            })
-          );
+      const apptsByCode = new Map<string, AppointmentItem[]>();
+      const sharedApptsRaw = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
+      if (sharedApptsRaw) {
+        const sharedAppts: AppointmentItem[] = JSON.parse(sharedApptsRaw);
+        if (Array.isArray(sharedAppts)) {
+          sharedAppts.forEach((apt) => {
+            const existingList = apptsByCode.get(apt.patientCode) || [];
+            existingList.push(apt);
+            apptsByCode.set(apt.patientCode, existingList);
+          });
         }
       }
+
+      setPatients((prev) =>
+        prev.map((p) => {
+          const matchedVital = latestVitalsByCode.get(p.patientCode);
+          const matchedAppts = apptsByCode.get(p.patientCode);
+
+          let nextVitals = p.latestVitals;
+          let nextLastUpdated = p.lastUpdated;
+          let nextAppointmentTime = p.appointmentTime;
+
+          if (matchedVital) {
+            const symptomText =
+              matchedVital.symptoms && matchedVital.symptoms.length > 0
+                ? matchedVital.symptoms.join(', ')
+                : `Phù mức ${matchedVital.edemaLevel}/5`;
+            nextLastUpdated = matchedVital.recordedAt;
+            nextVitals = `Cân nặng: ${matchedVital.weightKg} kg, HA: ${matchedVital.systolicBp}/${matchedVital.diastolicBp} mmHg | ${symptomText}`;
+          } else if (!sharedVitalsRaw) {
+            nextVitals = undefined;
+          }
+
+          if (matchedAppts && matchedAppts.length > 0) {
+            const latestAppt = matchedAppts[0];
+            const pendingCount = matchedAppts.filter((a) => a.status === 'Chờ xác nhận').length;
+            nextAppointmentTime = `${latestAppt.date} • ${latestAppt.timeSlot} (${latestAppt.status})${
+              pendingCount > 0 ? ` • ${pendingCount} chờ xác nhận` : ''
+            }`;
+          } else if (sharedApptsRaw) {
+            nextAppointmentTime = 'Chưa đặt lịch';
+          }
+
+          return {
+            ...p,
+            lastUpdated: nextLastUpdated,
+            latestVitals: nextVitals,
+            appointmentTime: nextAppointmentTime,
+            appointments: matchedAppts || p.appointments || [],
+          };
+        })
+      );
     } catch (err) {
-      console.error('Lỗi đồng bộ sinh hiệu:', err);
+      console.error('Lỗi đồng bộ dữ liệu bệnh nhân:', err);
     }
   };
 
   useEffect(() => {
-    loadPatientVitals();
-    window.addEventListener('cadiocare-storage-updated', loadPatientVitals);
-    window.addEventListener('storage', loadPatientVitals);
+    syncSharedPatientData();
+    window.addEventListener('cadiocare-storage-updated', syncSharedPatientData);
+    window.addEventListener('storage', syncSharedPatientData);
     return () => {
-      window.removeEventListener('cadiocare-storage-updated', loadPatientVitals);
-      window.removeEventListener('storage', loadPatientVitals);
+      window.removeEventListener('cadiocare-storage-updated', syncSharedPatientData);
+      window.removeEventListener('storage', syncSharedPatientData);
     };
   }, []);
+
+  const handleConfirmSingleAppointment = (patientCode: string, appointmentId: string) => {
+    try {
+      const rawAppts = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
+      if (!rawAppts) return;
+
+      const apptList: AppointmentItem[] = JSON.parse(rawAppts);
+      let confirmedAppt: AppointmentItem | undefined;
+
+      const updatedAppts = apptList.map((apt) => {
+        if (apt.id === appointmentId && apt.patientCode === patientCode) {
+          confirmedAppt = { ...apt, status: 'Đã xác nhận' };
+          return confirmedAppt;
+        }
+        return apt;
+      });
+
+      if (!confirmedAppt) return;
+
+      localStorage.setItem(STORAGE_KEYS.APPOINTMENTS, JSON.stringify(updatedAppts));
+
+      appendAuditLog({
+        actor: 'BS.CKII Nguyễn Văn An',
+        role: 'DOCTOR',
+        bpcCode: '1.2 / 5.1',
+        action: 'Xác nhận lịch khám của bệnh nhân',
+        detail: `${confirmedAppt.patientCode} • Ngày ${confirmedAppt.date} (${confirmedAppt.timeSlot})`,
+      });
+
+      pushDoctorNotificationToPatient({
+        patientCode: confirmedAppt.patientCode,
+        category: 'NHẮC LỊCH',
+        title: `BS.CKII Nguyễn Văn An đã xác nhận lịch khám ${confirmedAppt.date} (${confirmedAppt.timeSlot})`,
+        detail: `Lý do: ${confirmedAppt.reason}. Vui lòng đến đúng giờ khám.`,
+        doctorName: 'BS.CKII Nguyễn Văn An',
+      });
+
+      notifyStorageUpdated();
+    } catch (err) {
+      console.error('Lỗi xác nhận lịch hẹn:', err);
+    }
+  };
 
   const filteredPatients = patients.filter((p) => {
     const matchSearch =
@@ -178,9 +238,20 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       p.fullName.toLowerCase().includes(searchTerm.toLowerCase()) ||
       p.cccd.includes(searchTerm);
     const matchStatus = statusFilter === 'ALL' || p.status === statusFilter;
+    const hasPendingOrTodayInList =
+      p.appointments &&
+      p.appointments.some(
+        (a) => a.status === 'Chờ xác nhận' || a.status === 'Đã xác nhận'
+      );
     const matchAppointment =
       !appointmentFilterOnly ||
-      (p.appointmentTime && p.appointmentTime.includes('Lịch hẹn hôm nay'));
+      Boolean(hasPendingOrTodayInList) ||
+      Boolean(
+        p.appointmentTime &&
+          (p.appointmentTime.includes('Lịch hẹn hôm nay') ||
+            p.appointmentTime.includes('Chờ xác nhận') ||
+            p.appointmentTime.includes('Đã xác nhận'))
+      );
     return matchSearch && matchStatus && matchAppointment;
   });
 
@@ -206,6 +277,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       doctorInCharge: 'BS.CKII Nguyễn Văn An',
       lastUpdated: 'Vừa tạo',
       appointmentTime: '10:15 - Lịch hẹn mới',
+      appointments: [],
     };
 
     setPatients([newRecord, ...patients]);
@@ -265,7 +337,6 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
           </div>
 
           <div className="flex items-center space-x-2 w-full md:w-auto">
-            {/* Nút bộ lọc Lịch hẹn khám hôm nay (Đáp ứng Tiểu mục 1.2) */}
             <button
               onClick={() => setAppointmentFilterOnly(!appointmentFilterOnly)}
               className={`inline-flex items-center space-x-1.5 rounded-xl px-3 py-2 text-xs font-bold transition-all cursor-pointer border ${
@@ -341,7 +412,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                 </tr>
               ) : (
                 filteredPatients.map((patient) => (
-                  <tr key={patient.id} className="hover:bg-slate-50/80 transition-colors">
+                  <tr key={patient.id} className="hover:bg-slate-50/80 transition-colors align-top">
                     <td className="px-6 py-4">
                       <div className="font-bold text-slate-900 text-sm">{patient.fullName}</div>
                       <div className="font-mono text-blue-600 font-semibold mt-0.5">
@@ -371,7 +442,6 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                         {patient.hfType}
                       </span>
                     </td>
-                    {/* Chỉ số LVEF có nhãn tooltip nổi bật */}
                     <td className="px-4 py-4 font-mono font-bold text-slate-800">
                       <span
                         className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200"
@@ -380,7 +450,6 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                         {patient.lvefValue}%
                       </span>
                     </td>
-                    {/* Phân độ NYHA có nhãn tooltip nổi bật */}
                     <td className="px-4 py-4">
                       <span
                         className="font-bold px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200"
@@ -389,14 +458,54 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                         NYHA {patient.nyha}
                       </span>
                     </td>
-                    {/* Cột hiển thị khung giờ hẹn (1.2) */}
-                    <td className="px-4 py-4 text-slate-600 font-medium">
-                      <div className="flex items-center space-x-1">
-                        <Clock className="w-3 h-3 text-purple-600 flex-shrink-0" />
-                        <span className="text-[11px]">
-                          {patient.appointmentTime || 'Chưa đặt lịch'}
-                        </span>
-                      </div>
+                    <td className="px-4 py-4 text-slate-600 font-medium min-w-[240px]">
+                      {patient.appointments && patient.appointments.length > 0 ? (
+                        <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                          {patient.appointments.map((apt) => (
+                            <div
+                              key={apt.id}
+                              className="rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-[11px] space-y-1"
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
+                                  <Clock className="w-3 h-3 text-purple-600 flex-shrink-0" />
+                                  <span>
+                                    {apt.date} • {apt.timeSlot}
+                                  </span>
+                                </span>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold whitespace-nowrap ${
+                                    apt.status === 'Đã xác nhận'
+                                      ? 'bg-emerald-100 text-emerald-700'
+                                      : apt.status === 'Chờ xác nhận'
+                                      ? 'bg-amber-100 text-amber-700'
+                                      : 'bg-slate-200 text-slate-700'
+                                  }`}
+                                >
+                                  {apt.status}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">{apt.reason}</div>
+                              {apt.status === 'Chờ xác nhận' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleConfirmSingleAppointment(patient.patientCode, apt.id)}
+                                  className="rounded-md bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700 transition-colors cursor-pointer"
+                                >
+                                  ✓ Xác nhận lịch này
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="flex items-center space-x-1">
+                          <Clock className="w-3 h-3 text-purple-600 flex-shrink-0" />
+                          <span className="text-[11px]">
+                            {patient.appointmentTime || 'Chưa đặt lịch'}
+                          </span>
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-4 text-center">
                       <span
