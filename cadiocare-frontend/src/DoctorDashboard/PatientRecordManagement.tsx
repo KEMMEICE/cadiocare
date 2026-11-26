@@ -3,18 +3,16 @@ import {
   Users,
   Search,
   UserPlus,
-  FileText,
-  Activity,
-  ChevronRight,
   X,
-  CheckCircle2,
-  AlertTriangle,
-  HeartPulse,
   Stethoscope,
   Calendar,
-  Filter,
   Clock
 } from 'lucide-react';
+import {
+  appendAuditLog,
+  PatientVitalSubmission,
+  STORAGE_KEYS,
+} from '../utils/cadiocareStorage';
 
 // --- ĐỊNH NGHĨA KIỂU DỮ LIỆU ---
 export type HeartFailureType = 'HFrEF' | 'HFmrEF' | 'HFpEF';
@@ -96,7 +94,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [appointmentFilterOnly, setAppointmentFilterOnly] = useState<boolean>(false); // Bộ lọc Lịch hẹn hôm nay (1.2)
-  
+
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newFullName, setNewFullName] = useState('');
   const [newAge, setNewAge] = useState('');
@@ -106,68 +104,83 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
   const [newLvef, setNewLvef] = useState('');
   const [newNyha, setNewNyha] = useState<NYHALevel>('II');
 
-  // Hàm load dữ liệu sinh hiệu từ localStorage
+  // Hàm đồng bộ dữ liệu sinh hiệu từ kho chung cadiocare_5_1_vitals (và tương thích patient_latest_vitals)
   const loadPatientVitals = () => {
     try {
+      const sharedVitalsRaw = localStorage.getItem(STORAGE_KEYS.VITALS);
+      if (sharedVitalsRaw) {
+        const sharedVitals: PatientVitalSubmission[] = JSON.parse(sharedVitalsRaw);
+        if (Array.isArray(sharedVitals) && sharedVitals.length > 0) {
+          const latestByCode = new Map<string, PatientVitalSubmission>();
+          sharedVitals.forEach((item) => {
+            if (!latestByCode.has(item.patientCode)) {
+              latestByCode.set(item.patientCode, item);
+            }
+          });
+
+          setPatients((prev) =>
+            prev.map((p) => {
+              const matched = latestByCode.get(p.patientCode);
+              if (!matched) return p;
+              const symptomText =
+                matched.symptoms && matched.symptoms.length > 0
+                  ? matched.symptoms.join(', ')
+                  : `Phù mức ${matched.edemaLevel}/5`;
+              return {
+                ...p,
+                lastUpdated: matched.recordedAt,
+                latestVitals: `Cân nặng: ${matched.weightKg} kg, HA: ${matched.systolicBp}/${matched.diastolicBp} mmHg | ${symptomText}`,
+              };
+            })
+          );
+          return;
+        }
+      }
+
+      // Fallback nếu có dữ liệu cũ ở khóa patient_latest_vitals
       const savedVitals = localStorage.getItem('patient_latest_vitals');
       if (savedVitals) {
         const vitalsList = JSON.parse(savedVitals);
         if (vitalsList && vitalsList.length > 0) {
           const latest = vitalsList[0];
-          setPatients(prev => prev.map(p => {
-            if (p.patientCode === latest.patientCode) {
-              return {
-                ...p,
-                lastUpdated: latest.date,
-                latestVitals: `Cân nặng: ${latest.weight}, HA: ${latest.bloodPressure} (${latest.dyspnea})`
-              };
-            }
-            return p;
-          }));
-        }
-      }
-    } catch (err) {
-      console.error("Lỗi đồng bộ sinh hiệu:", err);
-    }
-  };
-
- // Đọc dữ liệu đồng bộ sinh hiệu từ Cổng Bệnh nhân (localStorage)
- useEffect(() => {
-    const loadPatientVitals = () => {
-      try {
-        const savedVitals = localStorage.getItem('patient_latest_vitals');
-        if (savedVitals) {
-          const vitalsList = JSON.parse(savedVitals);
-          if (vitalsList && vitalsList.length > 0) {
-            const latest = vitalsList[0]; // Lấy bản ghi mới nhất của bất kỳ bệnh nhân nào vừa gửi
-            setPatients(prev => prev.map(p => {
-              // Khớp mã bệnh nhân hoặc nếu muốn test nhanh cho dòng đầu tiên (Trần Văn Mạnh)
-              if (p.patientCode === latest.patientCode || p.patientCode === 'BN-2026-0891') {
+          setPatients((prev) =>
+            prev.map((p) => {
+              if (p.patientCode === latest.patientCode) {
                 return {
                   ...p,
                   lastUpdated: latest.date,
-                  latestVitals: `Cân nặng: ${latest.weight}, HA: ${latest.bloodPressure} | Khó thở: ${latest.dyspnea}`
+                  latestVitals: `Cân nặng: ${latest.weight}, HA: ${latest.bloodPressure} (${latest.dyspnea})`,
                 };
               }
               return p;
-            }));
-          }
+            })
+          );
         }
-      } catch (err) {
-        console.error("Lỗi đồng bộ sinh hiệu:", err);
       }
-    };
+    } catch (err) {
+      console.error('Lỗi đồng bộ sinh hiệu:', err);
+    }
+  };
 
+  useEffect(() => {
     loadPatientVitals();
+    window.addEventListener('cadiocare-storage-updated', loadPatientVitals);
+    window.addEventListener('storage', loadPatientVitals);
+    return () => {
+      window.removeEventListener('cadiocare-storage-updated', loadPatientVitals);
+      window.removeEventListener('storage', loadPatientVitals);
+    };
   }, []);
 
-  const filteredPatients = patients.filter(p => {
-    const matchSearch = 
+  const filteredPatients = patients.filter((p) => {
+    const matchSearch =
       p.patientCode.toLowerCase().includes(searchTerm.toLowerCase()) ||
       p.fullName.toLowerCase().includes(searchTerm.toLowerCase()) ||
       p.cccd.includes(searchTerm);
     const matchStatus = statusFilter === 'ALL' || p.status === statusFilter;
-    const matchAppointment = !appointmentFilterOnly || (p.appointmentTime && p.appointmentTime.includes('Lịch hẹn hôm nay'));
+    const matchAppointment =
+      !appointmentFilterOnly ||
+      (p.appointmentTime && p.appointmentTime.includes('Lịch hẹn hôm nay'));
     return matchSearch && matchStatus && matchAppointment;
   });
 
@@ -178,9 +191,10 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       return;
     }
 
+    const generatedCode = `BN-2026-${Math.floor(1000 + Math.random() * 9000)}`;
     const newRecord: PatientRecord = {
       id: `p-${Date.now()}`,
-      patientCode: `BN-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+      patientCode: generatedCode,
       fullName: newFullName,
       age: parseInt(newAge, 10),
       gender: newGender,
@@ -195,6 +209,14 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
     };
 
     setPatients([newRecord, ...patients]);
+    appendAuditLog({
+      actor: 'BS.CKII Nguyễn Văn An',
+      role: 'DOCTOR',
+      bpcCode: '1.1',
+      action: 'Tạo hồ sơ bệnh án mới',
+      detail: `${newRecord.patientCode} - ${newRecord.fullName} (${newRecord.hfType}, LVEF ${newRecord.lvefValue}%, NYHA ${newRecord.nyha})`,
+    });
+
     setIsModalOpen(false);
     setNewFullName('');
     setNewAge('');
@@ -247,8 +269,8 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
             <button
               onClick={() => setAppointmentFilterOnly(!appointmentFilterOnly)}
               className={`inline-flex items-center space-x-1.5 rounded-xl px-3 py-2 text-xs font-bold transition-all cursor-pointer border ${
-                appointmentFilterOnly 
-                  ? 'bg-purple-600 text-white border-purple-600 shadow-md' 
+                appointmentFilterOnly
+                  ? 'bg-purple-600 text-white border-purple-600 shadow-md'
                   : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
               }`}
             >
@@ -287,13 +309,22 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
               <tr>
                 <th className="px-6 py-3.5">Mã BN & Họ Tên</th>
                 <th className="px-4 py-3.5">Tuổi / Giới</th>
-                <th className="px-4 py-3.5" title="HFrEF: Suy tim phân suất tống máu giảm (≤40%) | HFpEF: Suy tim phân suất tống máu bảo tồn (≥50%)">
+                <th
+                  className="px-4 py-3.5"
+                  title="HFrEF: Suy tim phân suất tống máu giảm (≤40%) | HFpEF: Suy tim phân suất tống máu bảo tồn (≥50%)"
+                >
                   Phân loại Suy tim <span className="text-[10px] text-blue-600 lowercase">(?)</span>
                 </th>
-                <th className="px-4 py-3.5" title="Phân suất tống máu thất trái (LVEF Bình thường: 50-70%)">
+                <th
+                  className="px-4 py-3.5"
+                  title="Phân suất tống máu thất trái (LVEF Bình thường: 50-70%)"
+                >
                   Chỉ số LVEF <span className="text-[10px] text-blue-600 lowercase">(?)</span>
                 </th>
-                <th className="px-4 py-3.5" title="Phân độ triệu chứng suy tim theo Hiệp hội Tim mạch New York (NYHA I đến IV)">
+                <th
+                  className="px-4 py-3.5"
+                  title="Phân độ triệu chứng suy tim theo Hiệp hội Tim mạch New York (NYHA I đến IV)"
+                >
                   Phân độ NYHA <span className="text-[10px] text-blue-600 lowercase">(?)</span>
                 </th>
                 <th className="px-4 py-3.5">Khung giờ hẹn (1.2)</th>
@@ -313,7 +344,9 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                   <tr key={patient.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="px-6 py-4">
                       <div className="font-bold text-slate-900 text-sm">{patient.fullName}</div>
-                      <div className="font-mono text-blue-600 font-semibold mt-0.5">{patient.patientCode}</div>
+                      <div className="font-mono text-blue-600 font-semibold mt-0.5">
+                        {patient.patientCode}
+                      </div>
                       <div className="text-[10px] text-slate-400">CCCD: {patient.cccd}</div>
                       {patient.latestVitals && (
                         <div className="mt-1.5 inline-flex items-center px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-bold shadow-sm animate-pulse">
@@ -325,25 +358,34 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                       {patient.age} tuổi • {patient.gender}
                     </td>
                     <td className="px-4 py-4">
-                      <span className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold ${
-                        patient.hfType === 'HFrEF' 
-                          ? 'bg-rose-100 text-rose-700 border border-rose-200' 
-                          : patient.hfType === 'HFpEF'
-                          ? 'bg-blue-100 text-blue-700 border border-blue-200'
-                          : 'bg-amber-100 text-amber-700 border border-amber-200'
-                      }`} title={`Kiểu hình suy tim: ${patient.hfType}`}>
+                      <span
+                        className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold ${
+                          patient.hfType === 'HFrEF'
+                            ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                            : patient.hfType === 'HFpEF'
+                            ? 'bg-blue-100 text-blue-700 border border-blue-200'
+                            : 'bg-amber-100 text-amber-700 border border-amber-200'
+                        }`}
+                        title={`Kiểu hình suy tim: ${patient.hfType}`}
+                      >
                         {patient.hfType}
                       </span>
                     </td>
                     {/* Chỉ số LVEF có nhãn tooltip nổi bật */}
                     <td className="px-4 py-4 font-mono font-bold text-slate-800">
-                      <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200" title="Chỉ số phân suất tống máu thất trái (LVEF)">
+                      <span
+                        className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200"
+                        title="Chỉ số phân suất tống máu thất trái (LVEF)"
+                      >
                         {patient.lvefValue}%
                       </span>
                     </td>
                     {/* Phân độ NYHA có nhãn tooltip nổi bật */}
                     <td className="px-4 py-4">
-                      <span className="font-bold px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200" title={`Phân độ suy tim NYHA ${patient.nyha}`}>
+                      <span
+                        className="font-bold px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200"
+                        title={`Phân độ suy tim NYHA ${patient.nyha}`}
+                      >
                         NYHA {patient.nyha}
                       </span>
                     </td>
@@ -351,17 +393,21 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                     <td className="px-4 py-4 text-slate-600 font-medium">
                       <div className="flex items-center space-x-1">
                         <Clock className="w-3 h-3 text-purple-600 flex-shrink-0" />
-                        <span className="text-[11px]">{patient.appointmentTime || 'Chưa đặt lịch'}</span>
+                        <span className="text-[11px]">
+                          {patient.appointmentTime || 'Chưa đặt lịch'}
+                        </span>
                       </div>
                     </td>
                     <td className="px-4 py-4 text-center">
-                      <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold ${
-                        patient.status === 'Đang khám'
-                          ? 'bg-purple-100 text-purple-700 animate-pulse'
-                          : patient.status === 'Chờ khám'
-                          ? 'bg-amber-100 text-amber-700'
-                          : 'bg-emerald-100 text-emerald-700'
-                      }`}>
+                      <span
+                        className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                          patient.status === 'Đang khám'
+                            ? 'bg-purple-100 text-purple-700 animate-pulse'
+                            : patient.status === 'Chờ khám'
+                            ? 'bg-amber-100 text-amber-700'
+                            : 'bg-emerald-100 text-emerald-700'
+                        }`}
+                      >
                         {patient.status}
                       </span>
                     </td>

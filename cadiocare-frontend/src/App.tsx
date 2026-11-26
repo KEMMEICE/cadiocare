@@ -33,11 +33,12 @@ export default function App() {
   if (isAuthenticated) {
     // Chuẩn hóa role về chữ hoa để tránh lỗi lệch định dạng (patient -> PATIENT)
     const normalizedRole = userRole ? userRole.toUpperCase() : '';
+    const currentUsername = localStorage.getItem('username') || 'Bệnh nhân Ngoại trú';
 
     return (
       <div className="App">
         {normalizedRole === 'PATIENT' ? (
-          <PatientPortal />
+          <PatientPortal username={currentUsername} />
         ) : normalizedRole === 'ADMIN' ? (
           <AdminPortal />
         ) : (
