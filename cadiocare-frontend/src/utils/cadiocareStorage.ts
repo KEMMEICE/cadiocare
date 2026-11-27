@@ -29,6 +29,7 @@ export interface SharedAlertItem {
   id: string;
   patient_code: string;
   patient_name: string;
+  assigned_doctor?: string;
   recorded_at: string;
   alert_type:
     | 'YELLOW_BP_HIGH'
@@ -70,6 +71,36 @@ export interface AuditLogEntry {
   detail: string;
 }
 
+export interface HeartFailurePatientRecord {
+  id: string;
+  patientCode: string;
+  fullName: string;
+  username?: string;
+  age?: number;
+  gender?: 'Nam' | 'Nữ';
+  cccd?: string;
+  hfType?: 'HFrEF' | 'HFmrEF' | 'HFpEF';
+  lvef?: string;
+  nyha?: string;
+  visitStatus?: 'Đang khám' | 'Chờ khám' | 'Đã hoàn tất' | 'Chưa đặt lịch';
+  department?: string;
+  assignedDoctor?: string;
+  latestVitals?: {
+    recordedAt: string;
+    weightKg: number;
+    systolicBp: number;
+    diastolicBp: number;
+    heartRate: number;
+    edemaLevel: number;
+    symptoms: string[];
+    alertType: PatientVitalSubmission['alertType'];
+    alertMessage?: string;
+  };
+  alertSeverity?: 'NONE' | 'YELLOW' | 'RED';
+  alertBadgeText?: string;
+  updatedAt: string;
+}
+
 export const STORAGE_KEYS = {
   APPOINTMENTS: 'cadiocare_5_1_appointments',
   VITALS: 'cadiocare_5_1_vitals',
@@ -78,10 +109,12 @@ export const STORAGE_KEYS = {
   CARE_PLAN: 'cadiocare_5_3_care_plan',
   NOTIFICATIONS: 'cadiocare_5_4_notifications',
   AUDIT_LOGS: 'cadiocare_audit_logs',
+  PATIENTS: 'cadiocare_heart_failure_patients',
 };
 
 const MAX_AUDIT_LOGS = 300;
 const MAX_VITALS_RECORDS = 200;
+const DEFAULT_DOCTOR_NAME = 'BS.CKII Nguyễn Văn An';
 
 function safeParseArray<T>(key: string, fallback: T[] = []): T[] {
   try {
@@ -126,16 +159,226 @@ export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>) {
   }
 }
 
+function getPatientDoctorStorageKey(patientCode: string): string {
+  return `cadiocare_patient_doctor_${patientCode.trim().toUpperCase()}`;
+}
+
+export function getAssignedDoctorForPatient(patientCode?: string): string {
+  const cleanCode = (patientCode || '').trim().toUpperCase();
+  if (!cleanCode) return DEFAULT_DOCTOR_NAME;
+
+  try {
+    const direct = localStorage.getItem(getPatientDoctorStorageKey(cleanCode));
+    if (direct && direct.trim()) {
+      return direct.trim();
+    }
+  } catch {}
+
+  const storedPatients = safeParseArray<HeartFailurePatientRecord>(STORAGE_KEYS.PATIENTS, []);
+  const matched = storedPatients.find(
+    (p) => String(p.patientCode || '').trim().toUpperCase() === cleanCode
+  );
+  if (matched?.assignedDoctor && matched.assignedDoctor.trim()) {
+    return matched.assignedDoctor.trim();
+  }
+
+  return DEFAULT_DOCTOR_NAME;
+}
+
+export function setAssignedDoctorForPatient(
+  patientCode: string,
+  doctorName: string,
+  actorLabel = 'Quản trị viên (Admin)'
+) {
+  const cleanCode = (patientCode || '').trim().toUpperCase();
+  const cleanDoctor = (doctorName || '').trim() || DEFAULT_DOCTOR_NAME;
+  if (!cleanCode) return;
+
+  try {
+    localStorage.setItem(getPatientDoctorStorageKey(cleanCode), cleanDoctor);
+  } catch (err) {
+    console.error('Lỗi lưu bác sĩ phụ trách bệnh nhân:', err);
+  }
+
+  upsertPatientFromPortal({
+    patientCode: cleanCode,
+    assignedDoctor: cleanDoctor,
+  });
+
+  // Cập nhật luôn bác sĩ phụ trách trên các cảnh báo/yêu cầu đang PENDING của bệnh nhân này
+  const currentAlerts = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
+  const updatedAlerts = currentAlerts.map((item) => {
+    if (
+      String(item.patient_code || '').trim().toUpperCase() === cleanCode &&
+      item.status === 'PENDING'
+    ) {
+      return {
+        ...item,
+        assigned_doctor: cleanDoctor,
+      };
+    }
+    return item;
+  });
+  safeWriteJSON(STORAGE_KEYS.ALERTS, updatedAlerts);
+
+  appendAuditLog({
+    actor: actorLabel,
+    role: 'ADMIN',
+    bpcCode: 'ADMIN',
+    action: 'Phân công bác sĩ theo dõi & khám cho bệnh nhân',
+    detail: `${cleanCode} • Bác sĩ phụ trách: ${cleanDoctor}`,
+  });
+
+  notifyStorageUpdated();
+}
+
+export function getAlertsForDoctor(doctorName?: string): SharedAlertItem[] {
+  const all = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
+  if (!doctorName || !doctorName.trim()) return all;
+  const target = doctorName.trim().toLowerCase();
+
+  return all.filter((item) => {
+    const doc = (item.assigned_doctor || getAssignedDoctorForPatient(item.patient_code))
+      .trim()
+      .toLowerCase();
+    return doc === target;
+  });
+}
+
+export function getStoredPatients(): HeartFailurePatientRecord[] {
+  return safeParseArray<HeartFailurePatientRecord>(STORAGE_KEYS.PATIENTS, []);
+}
+
+export function saveStoredPatients(patients: HeartFailurePatientRecord[]): boolean {
+  const ok = safeWriteJSON(STORAGE_KEYS.PATIENTS, patients);
+  if (ok) {
+    notifyStorageUpdated();
+  }
+  return ok;
+}
+
 /**
- * Bệnh nhân đặt lịch khám (5.1) -> lưu vào danh sách lịch hẹn, đẩy thông báo sang phía Bác sĩ và ghi Audit Log
+ * Tạo mới hoặc cập nhật hồ sơ bệnh nhân suy tim theo patientCode riêng biệt
+ * để xuất hiện và cập nhật trực tiếp trên bảng của Bác sĩ.
+ */
+export function upsertPatientFromPortal(payload: {
+  patientCode: string;
+  patientName?: string;
+  username?: string;
+  assignedDoctor?: string;
+  vitals?: {
+    recordedAt: string;
+    weightKg: number;
+    systolicBp: number;
+    diastolicBp: number;
+    heartRate: number;
+    edemaLevel: number;
+    symptoms: string[];
+    alertType: PatientVitalSubmission['alertType'];
+    alertMessage?: string;
+  };
+  visitStatus?: HeartFailurePatientRecord['visitStatus'];
+}): HeartFailurePatientRecord {
+  const cleanCode =
+    (payload.patientCode || '').trim().toUpperCase() ||
+    `BN-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+  const cleanUsername = (payload.username || '').trim();
+  const cleanName =
+    (payload.patientName || '').trim() || cleanUsername || `Bệnh nhân ${cleanCode}`;
+
+  const currentPatients = safeParseArray<HeartFailurePatientRecord>(STORAGE_KEYS.PATIENTS, []);
+  const idx = currentPatients.findIndex(
+    (p) => String(p.patientCode || '').trim().toUpperCase() === cleanCode
+  );
+
+  let savedDoctorOverride: string | undefined;
+  try {
+    const rawDoc = localStorage.getItem(getPatientDoctorStorageKey(cleanCode));
+    if (rawDoc && rawDoc.trim()) savedDoctorOverride = rawDoc.trim();
+  } catch {}
+
+  const nowStr = new Date().toLocaleString('vi-VN');
+  const alertType = payload.vitals?.alertType || 'NONE';
+  const alertSeverity: HeartFailurePatientRecord['alertSeverity'] =
+    alertType === 'NONE' ? 'NONE' : alertType.startsWith('RED') ? 'RED' : 'YELLOW';
+
+  const alertBadgeText =
+    alertType === 'NONE'
+      ? undefined
+      : payload.vitals?.alertMessage ||
+        (alertSeverity === 'RED' ? 'Cảnh báo nguy cơ cao' : 'Cảnh báo theo dõi');
+
+  if (idx >= 0) {
+    const existing = currentPatients[idx];
+    const resolvedDoctor =
+      payload.assignedDoctor ||
+      savedDoctorOverride ||
+      existing.assignedDoctor ||
+      DEFAULT_DOCTOR_NAME;
+
+    const updatedRecord: HeartFailurePatientRecord = {
+      ...existing,
+      patientCode: cleanCode,
+      fullName:
+        existing.fullName && existing.fullName !== existing.patientCode
+          ? existing.fullName
+          : cleanName,
+      username: cleanUsername || existing.username,
+      assignedDoctor: resolvedDoctor,
+      latestVitals: payload.vitals || existing.latestVitals,
+      visitStatus: payload.visitStatus || existing.visitStatus || 'Chờ khám',
+      alertSeverity: payload.vitals ? alertSeverity : existing.alertSeverity || 'NONE',
+      alertBadgeText: payload.vitals ? alertBadgeText : existing.alertBadgeText,
+      updatedAt: nowStr,
+    };
+    const next = [...currentPatients];
+    next[idx] = updatedRecord;
+    safeWriteJSON(STORAGE_KEYS.PATIENTS, next);
+    notifyStorageUpdated();
+    return updatedRecord;
+  }
+
+  const resolvedNewDoctor =
+    payload.assignedDoctor || savedDoctorOverride || DEFAULT_DOCTOR_NAME;
+
+  const createdRecord: HeartFailurePatientRecord = {
+    id: `PT-${cleanCode}-${Date.now()}`,
+    patientCode: cleanCode,
+    fullName: cleanName,
+    username: cleanUsername || cleanName,
+    age: 58,
+    gender: 'Nam',
+    cccd: 'Đang cập nhật',
+    hfType: 'HFrEF',
+    lvef: '35%',
+    nyha: 'NYHA II',
+    visitStatus: payload.visitStatus || 'Chờ khám',
+    department: 'Khoa Tim mạch Ngoại trú',
+    assignedDoctor: resolvedNewDoctor,
+    latestVitals: payload.vitals,
+    alertSeverity,
+    alertBadgeText,
+    updatedAt: nowStr,
+  };
+
+  safeWriteJSON(STORAGE_KEYS.PATIENTS, [createdRecord, ...currentPatients]);
+  notifyStorageUpdated();
+  return createdRecord;
+}
+
+/**
+ * Bệnh nhân đặt lịch khám (5.1) -> lưu vào danh sách lịch hẹn, cập nhật hồ sơ bệnh nhân, đẩy thông báo sang phía Bác sĩ và ghi Audit Log
  */
 export function pushAppointmentToDoctorStorage(
   appointment: AppointmentItem,
   actorLabel: string
 ) {
   const createdAt = appointment.createdAt || new Date().toLocaleString('vi-VN');
+  const resolvedDoctor =
+    appointment.doctorName || getAssignedDoctorForPatient(appointment.patientCode);
   const apptWithTime: AppointmentItem = {
     ...appointment,
+    doctorName: resolvedDoctor,
     createdAt,
   };
 
@@ -148,13 +391,23 @@ export function pushAppointmentToDoctorStorage(
       : [apptWithTime, ...currentAppts];
   safeWriteJSON(STORAGE_KEYS.APPOINTMENTS, nextAppts);
 
-  // 2. Tạo thông báo/yêu cầu lịch khám gửi sang hàng đợi Bác sĩ (cadiocare_shared_alerts)
+  // 2. Đảm bảo bệnh nhân có hồ sơ trong danh sách bệnh nhân suy tim
+  upsertPatientFromPortal({
+    patientCode: apptWithTime.patientCode,
+    patientName: apptWithTime.patientName,
+    username: actorLabel,
+    assignedDoctor: resolvedDoctor,
+    visitStatus: 'Chờ khám',
+  });
+
+  // 3. Tạo thông báo/yêu cầu lịch khám gửi sang hàng đợi Bác sĩ (cadiocare_shared_alerts)
   const currentAlerts = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
   const alertId = `APT-ALT-${apptWithTime.id}`;
   const appointmentAlert: SharedAlertItem = {
     id: alertId,
     patient_code: apptWithTime.patientCode,
     patient_name: apptWithTime.patientName,
+    assigned_doctor: resolvedDoctor,
     recorded_at: createdAt,
     alert_type: 'APPOINTMENT_REQUEST',
     severity: 'YELLOW',
@@ -170,13 +423,13 @@ export function pushAppointmentToDoctorStorage(
   );
   safeWriteJSON(STORAGE_KEYS.ALERTS, [appointmentAlert, ...filteredAlerts]);
 
-  // 3. Ghi Nhật ký hoạt động (5.1)
+  // 4. Ghi Nhật ký hoạt động (5.1)
   appendAuditLog({
     actor: actorLabel,
     role: 'PATIENT',
     bpcCode: '5.1',
     action: 'Đặt lịch khám ngoại trú & gửi tới Bác sĩ',
-    detail: `${apptWithTime.patientCode} • Ngày ${apptWithTime.date} (${apptWithTime.timeSlot}) • Lý do: ${apptWithTime.reason}`,
+    detail: `${apptWithTime.patientCode} • Ngày ${apptWithTime.date} (${apptWithTime.timeSlot}) • Bác sĩ: ${apptWithTime.doctorName} • Lý do: ${apptWithTime.reason}`,
   });
 
   notifyStorageUpdated();
@@ -298,36 +551,59 @@ export function pushVitalAndAlertToStorage(
   submission: PatientVitalSubmission,
   actorLabel: string
 ) {
-  // 1. Lưu lịch sử sinh hiệu (BPC 5.1)
+  const assignedDoctor = getAssignedDoctorForPatient(submission.patientCode);
+
+  // 1. Lưu lịch sử sinh hiệu theo đúng patientCode (BPC 5.1)
   const currentVitals = safeParseArray<PatientVitalSubmission>(STORAGE_KEYS.VITALS, []);
   const nextVitals = [submission, ...currentVitals].slice(0, MAX_VITALS_RECORDS);
   safeWriteJSON(STORAGE_KEYS.VITALS, nextVitals);
 
-  // 2. Nếu có cảnh báo -> đẩy vào kho cảnh báo chung cho Bác sĩ
+  // 2. Tạo/cập nhật hồ sơ bệnh nhân trong danh sách bệnh nhân suy tim của Bác sĩ
+  upsertPatientFromPortal({
+    patientCode: submission.patientCode,
+    patientName: submission.patientName,
+    username: actorLabel,
+    assignedDoctor,
+    vitals: {
+      recordedAt: submission.recordedAt,
+      weightKg: submission.weightKg,
+      systolicBp: submission.systolicBp,
+      diastolicBp: submission.diastolicBp,
+      heartRate: submission.heartRate,
+      edemaLevel: submission.edemaLevel,
+      symptoms: submission.symptoms,
+      alertType: submission.alertType,
+      alertMessage: submission.alertMessage,
+    },
+    visitStatus: 'Chờ khám',
+  });
+
+  // 3. Nếu có cảnh báo -> đẩy vào kho cảnh báo chung cho Bác sĩ
   if (submission.alertType !== 'NONE') {
     const currentAlerts = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
     const newAlert: SharedAlertItem = {
       id: `ALT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       patient_code: submission.patientCode,
       patient_name: submission.patientName,
+      assigned_doctor: assignedDoctor,
       recorded_at: submission.recordedAt,
       alert_type: submission.alertType,
       severity: submission.alertType.startsWith('RED') ? 'RED' : 'YELLOW',
       status: 'PENDING',
-      summary: `${submission.weightKg} kg • HA ${submission.systolicBp}/${submission.diastolicBp} mmHg • Mạch ${submission.heartRate} bpm`,
+      summary: `${submission.weightKg} kg • HA ${submission.systolicBp}/${submission.diastolicBp} mmHg • Mạch ${submission.heartRate} bpm • BS: ${assignedDoctor}`,
       symptoms: submission.symptoms,
       alert_message: submission.alertMessage,
     };
     safeWriteJSON(STORAGE_KEYS.ALERTS, [newAlert, ...currentAlerts]);
   }
 
-  // 3. Ghi vào Nhật ký hoạt động
+  // 4. Ghi vào Nhật ký hoạt động
   appendAuditLog({
     actor: actorLabel,
     role: 'PATIENT',
     bpcCode: '5.1',
     action: 'Gửi chỉ số theo dõi & triệu chứng ngoại trú',
-    detail: `${submission.patientCode} • Cân nặng: ${submission.weightKg} kg, HA: ${submission.systolicBp}/${submission.diastolicBp} mmHg, Mạch: ${submission.heartRate} bpm${
+    detail: `${submission.patientCode} • BS phụ trách: ${assignedDoctor} • Cân nặng: ${submission.weightKg} kg, HA: ${submission.systolicBp}/${submission.diastolicBp} mmHg, Mạch: ${submission.heartRate} bpm${
       submission.alertMessage ? ` [${submission.alertMessage}]` : ''
     }`,
   });
@@ -356,6 +632,7 @@ export function pushMedicationConfirmationToDoctorStorage(
   actorLabel: string
 ) {
   const confirmedAt = payload.recordedAt || new Date().toLocaleString('vi-VN');
+  const assignedDoctor = getAssignedDoctorForPatient(payload.patientCode);
   const medScheduleText = payload.schedule ? ` (${payload.schedule})` : '';
   const summaryText = `Xác nhận uống thuốc: ${payload.medicationName}${medScheduleText}`;
 
@@ -364,6 +641,7 @@ export function pushMedicationConfirmationToDoctorStorage(
     id: `MED-CNF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     patient_code: payload.patientCode.trim(),
     patient_name: payload.patientName.trim(),
+    assigned_doctor: assignedDoctor,
     recorded_at: confirmedAt,
     alert_type: 'MEDICATION_CONFIRMED',
     severity: 'YELLOW',
@@ -403,10 +681,12 @@ export function acknowledgeAlertInStorage(
 
   const updated = currentAlerts.map((item) => {
     if (item.id === alertId) {
+      const resolvedDoctor =
+        doctorName || item.assigned_doctor || getAssignedDoctorForPatient(item.patient_code);
       targetAlert = {
         ...item,
         status: 'ACKNOWLEDGED',
-        handled_by_doctor: doctorName,
+        handled_by_doctor: resolvedDoctor,
         handled_at: handledAt,
         doctor_note: doctorNote,
       };
@@ -418,7 +698,11 @@ export function acknowledgeAlertInStorage(
   safeWriteJSON(STORAGE_KEYS.ALERTS, updated);
 
   if (targetAlert) {
-    // Nếu cảnh báo này là yêu cầu đặt lịch khám -> cập nhật luôn trạng thái lịch hẹn thành "Đã xác nhận"
+    const actorDoctor =
+      targetAlert.handled_by_doctor ||
+      doctorName ||
+      getAssignedDoctorForPatient(targetAlert.patient_code);
+
     if (targetAlert.alert_type === 'APPOINTMENT_REQUEST' && targetAlert.appointment_id) {
       const currentAppts = safeParseArray<AppointmentItem>(STORAGE_KEYS.APPOINTMENTS, []);
       const updatedAppts = currentAppts.map((apt) =>
@@ -431,7 +715,7 @@ export function acknowledgeAlertInStorage(
     const isMedication = targetAlert.alert_type === 'MEDICATION_CONFIRMED';
 
     appendAuditLog({
-      actor: doctorName,
+      actor: actorDoctor,
       role: 'DOCTOR',
       bpcCode: isAppointment ? '1.2 / 5.1' : isMedication ? '5.3' : '3.5 / 4.1',
       action: isAppointment
@@ -444,7 +728,6 @@ export function acknowledgeAlertInStorage(
       }`,
     });
 
-    // Đẩy thông báo ngược lại cho Bệnh nhân (Tab 5.4)
     pushDoctorNotificationToPatient({
       patientCode: targetAlert.patient_code,
       category: isAppointment
@@ -453,10 +736,10 @@ export function acknowledgeAlertInStorage(
         ? 'NHẮC THUỐC'
         : 'PHẢN HỒI BÁC SĨ',
       title: isAppointment
-        ? `${doctorName} đã xác nhận lịch khám (${targetAlert.summary})`
+        ? `${actorDoctor} đã xác nhận lịch khám (${targetAlert.summary})`
         : isMedication
-        ? `${doctorName} đã ghi nhận việc bạn uống thuốc (${targetAlert.summary})`
-        : `${doctorName} đã tiếp nhận chỉ số & cảnh báo (${targetAlert.summary})`,
+        ? `${actorDoctor} đã ghi nhận việc bạn uống thuốc (${targetAlert.summary})`
+        : `${actorDoctor} đã tiếp nhận chỉ số & cảnh báo (${targetAlert.summary})`,
       detail:
         doctorNote ||
         (isAppointment
@@ -464,7 +747,7 @@ export function acknowledgeAlertInStorage(
           : isMedication
           ? 'Bác sĩ đã ghi nhận lịch uống thuốc của bạn. Hãy duy trì đúng liều và giờ theo hướng dẫn.'
           : 'Bác sĩ đã ghi nhận chỉ số bạn gửi. Vui lòng tiếp tục theo dõi cân nặng, huyết áp và liên hệ cơ sở y tế nếu triệu chứng nặng thêm.'),
-      doctorName,
+      doctorName: actorDoctor,
     });
   }
 

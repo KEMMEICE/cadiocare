@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Bell, CheckCircle2, Clock, ExternalLink } from 'lucide-react';
 import {
   acknowledgeAlertInStorage,
+  getAlertsForDoctor,
   SharedAlertItem,
-  STORAGE_KEYS,
 } from '../utils/cadiocareStorage';
 
 interface NotificationBellProps {
@@ -12,18 +12,24 @@ interface NotificationBellProps {
 }
 
 export default function NotificationBell({
-  doctorName = 'BS.CKII Nguyễn Văn An',
+  doctorName,
   onSelectPatient,
 }: NotificationBellProps) {
   const [open, setOpen] = useState(false);
   const [alerts, setAlerts] = useState<SharedAlertItem[]>([]);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const activeDoctorName = (
+    doctorName ||
+    localStorage.getItem('doctor_name') ||
+    localStorage.getItem('full_name') ||
+    localStorage.getItem('username') ||
+    'BS.CKII Nguyễn Văn An'
+  ).trim();
+
   const loadAlerts = () => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEYS.ALERTS);
-      const parsed: SharedAlertItem[] = raw ? JSON.parse(raw) : [];
-      setAlerts(parsed);
+      setAlerts(getAlertsForDoctor(activeDoctorName));
     } catch (err) {
       console.error('Lỗi đọc danh sách cảnh báo:', err);
     }
@@ -38,7 +44,7 @@ export default function NotificationBell({
       window.removeEventListener('cadiocare-storage-updated', handleUpdate);
       window.removeEventListener('storage', handleUpdate);
     };
-  }, []);
+  }, [activeDoctorName]);
 
   // Đóng dropdown khi click ra ngoài
   useEffect(() => {
@@ -61,7 +67,7 @@ export default function NotificationBell({
         type="button"
         onClick={() => setOpen((prev) => !prev)}
         className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-        title="Trung tâm cảnh báo từ bệnh nhân"
+        title={`Trung tâm cảnh báo — ${activeDoctorName}`}
       >
         <Bell className="h-5 w-5" />
         {pendingAlerts.length > 0 && (
@@ -77,7 +83,7 @@ export default function NotificationBell({
             <div>
               <h3 className="text-sm font-bold text-slate-900">Trung tâm cảnh báo ngoại trú</h3>
               <p className="text-[11px] text-slate-500">
-                {redCount} cảnh báo Đỏ • {yellowCount} cảnh báo Vàng chờ xử lý
+                {activeDoctorName} • {redCount} Đỏ • {yellowCount} Vàng chờ xử lý
               </p>
             </div>
             <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-[11px] font-bold text-blue-700">
@@ -88,7 +94,7 @@ export default function NotificationBell({
           <div className="max-h-96 overflow-y-auto divide-y divide-slate-100">
             {alerts.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
-                Hiện chưa có cảnh báo sinh hiệu nào từ bệnh nhân.
+                Hiện chưa có cảnh báo nào phân công cho {activeDoctorName}.
               </div>
             ) : (
               alerts.map((item) => {
@@ -157,7 +163,7 @@ export default function NotificationBell({
                       {isPending ? (
                         <button
                           type="button"
-                          onClick={() => acknowledgeAlertInStorage(item.id, doctorName)}
+                          onClick={() => acknowledgeAlertInStorage(item.id, activeDoctorName)}
                           className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 cursor-pointer"
                         >
                           <CheckCircle2 className="h-3 w-3" />
@@ -165,7 +171,7 @@ export default function NotificationBell({
                         </button>
                       ) : (
                         <span className="text-[11px] font-medium text-emerald-700">
-                          Đã xử lý bởi {item.handled_by_doctor || doctorName}
+                          Đã xử lý bởi {item.handled_by_doctor || activeDoctorName}
                         </span>
                       )}
                     </div>

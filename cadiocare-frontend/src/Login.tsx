@@ -17,8 +17,10 @@ interface LoginProps {
 
 const LOCKED_USERS_STORAGE_KEY = 'cadiocare_locked_users';
 const ADMIN_USERS_STORAGE_KEY = 'cadiocare_admin_users';
+const PENDING_REGISTRATIONS_STORAGE_KEY = 'cadiocare_pending_registrations';
 const PASSWORD_OVERRIDES_STORAGE_KEY = 'cadiocare_password_overrides';
 const PASSWORD_RESET_REQUESTS_STORAGE_KEY = 'cadiocare_password_reset_requests';
+const CURRENT_USER_STORAGE_KEY = 'cadiocare_current_user';
 
 function emitStorageUpdated() {
   try {
@@ -26,33 +28,23 @@ function emitStorageUpdated() {
   } catch {}
 }
 
-function isUserLockedInAdmin(usernameInput: string): boolean {
+function findPendingRegistration(usernameInput: string): any | null {
   const normalized = usernameInput.trim().toLowerCase();
-  if (!normalized) return false;
-
+  if (!normalized) return null;
   try {
-    const rawAdminUsers = localStorage.getItem(ADMIN_USERS_STORAGE_KEY);
-    if (rawAdminUsers) {
-      const adminUsers = JSON.parse(rawAdminUsers);
-      if (Array.isArray(adminUsers)) {
-        const matched = adminUsers.find(
-          (u: any) => String(u?.username || '').trim().toLowerCase() === normalized
-        );
-        if (matched) {
-          return matched.status === 'Bị khóa';
-        }
-      }
-    }
-  } catch {}
-
-  try {
-    const rawLocked = localStorage.getItem(LOCKED_USERS_STORAGE_KEY);
-    if (!rawLocked) return false;
-    const lockedList: string[] = JSON.parse(rawLocked);
-    if (!Array.isArray(lockedList)) return false;
-    return lockedList.some((item) => String(item).trim().toLowerCase() === normalized);
+    const raw = localStorage.getItem(PENDING_REGISTRATIONS_STORAGE_KEY);
+    if (!raw) return null;
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return null;
+    return (
+      list.find(
+        (u: any) =>
+          String(u?.username || '').trim().toLowerCase() === normalized ||
+          String(u?.email || '').trim().toLowerCase() === normalized
+      ) || null
+    );
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -76,6 +68,43 @@ function findAdminManagedUser(usernameInput: string): any | null {
   }
 }
 
+function isUserPendingApproval(usernameInput: string): boolean {
+  const normalized = usernameInput.trim().toLowerCase();
+  if (!normalized) return false;
+
+  if (findPendingRegistration(normalized)) {
+    return true;
+  }
+
+  const managed = findAdminManagedUser(normalized);
+  if (managed && String(managed.status || '').trim() === 'Chờ duyệt') {
+    return true;
+  }
+
+  return false;
+}
+
+function isUserLockedInAdmin(usernameInput: string): boolean {
+  const normalized = usernameInput.trim().toLowerCase();
+  if (!normalized) return false;
+
+  const managed = findAdminManagedUser(normalized);
+  if (managed) {
+    const statusStr = String(managed.status || '').trim();
+    return statusStr === 'Bị khóa' || statusStr === 'Tạm ngưng';
+  }
+
+  try {
+    const rawLocked = localStorage.getItem(LOCKED_USERS_STORAGE_KEY);
+    if (!rawLocked) return false;
+    const lockedList: string[] = JSON.parse(rawLocked);
+    if (!Array.isArray(lockedList)) return false;
+    return lockedList.some((item) => String(item).trim().toLowerCase() === normalized);
+  } catch {
+    return false;
+  }
+}
+
 function getPasswordOverride(usernameInput: string): string | null {
   const normalized = usernameInput.trim().toLowerCase();
   if (!normalized) return null;
@@ -88,6 +117,77 @@ function getPasswordOverride(usernameInput: string): string | null {
   } catch {
     return null;
   }
+}
+
+function resolvePatientCodeForAccount(managedUser: any | null, accountUsername: string): string {
+  const directCode =
+    managedUser?.patientCode ||
+    (typeof managedUser?.departmentOrCode === 'string' &&
+    managedUser.departmentOrCode.startsWith('Mã BN:')
+      ? managedUser.departmentOrCode.replace('Mã BN:', '').trim()
+      : '');
+
+  if (directCode && String(directCode).trim().toUpperCase() !== 'BN-2026-0891') {
+    return String(directCode).trim();
+  }
+
+  const cleanUser = accountUsername.trim().toLowerCase();
+  if (cleanUser === 'bn_manh' || cleanUser === 'tranvanmanh') {
+    return 'BN-2026-0891';
+  }
+
+  const mapKey = `cadiocare_user_patient_code_${cleanUser}`;
+  const savedForUser = localStorage.getItem(mapKey);
+  if (savedForUser && savedForUser.trim()) {
+    return savedForUser.trim();
+  }
+
+  const randomNum = Math.floor(1000 + Math.random() * 9000);
+  const generatedCode = `BN-2026-${randomNum}`;
+  localStorage.setItem(mapKey, generatedCode);
+  return generatedCode;
+}
+
+function resolveDoctorCodeForAccount(managedUser: any | null, accountUsername: string): string {
+  const directStaffCode =
+    managedUser?.staffCode ||
+    managedUser?.employeeCode ||
+    managedUser?.doctorCode ||
+    (typeof managedUser?.departmentOrCode === 'string' &&
+    managedUser.departmentOrCode.startsWith('Mã NV:')
+      ? managedUser.departmentOrCode.replace('Mã NV:', '').trim()
+      : '');
+
+  if (directStaffCode && String(directStaffCode).trim()) {
+    return String(directStaffCode).trim();
+  }
+
+  const cleanUser = accountUsername.trim().toLowerCase();
+  if (cleanUser === 'bs_an' || cleanUser === 'nguyenvanan') {
+    return 'BS-0428';
+  }
+
+  const mapKey = `cadiocare_user_doctor_code_${cleanUser}`;
+  const savedCode = localStorage.getItem(mapKey);
+  if (savedCode && savedCode.trim()) {
+    return savedCode.trim();
+  }
+
+  const randomNum = Math.floor(1000 + Math.random() * 9000);
+  const generatedCode = `BS-${randomNum}`;
+  localStorage.setItem(mapKey, generatedCode);
+  return generatedCode;
+}
+
+function clearSessionStorage() {
+  localStorage.removeItem('access_token');
+  localStorage.removeItem('user_role');
+  localStorage.removeItem('username');
+  localStorage.removeItem('patient_code');
+  localStorage.removeItem('full_name');
+  localStorage.removeItem('doctor_code');
+  localStorage.removeItem('department');
+  localStorage.removeItem(CURRENT_USER_STORAGE_KEY);
 }
 
 export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps) {
@@ -105,6 +205,64 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
   const [forgotReason, setForgotReason] = useState('Quên mật khẩu đăng nhập hệ thống Cadiocare');
   const [forgotSuccess, setForgotSuccess] = useState<string | null>(null);
 
+  const completeAuthenticatedSession = (
+    token: string,
+    roleInput: string,
+    accountUsername: string,
+    managedUser: any | null,
+    extraUserInfo?: { fullName?: string; email?: string; department?: string; staffCode?: string }
+  ) => {
+    clearSessionStorage();
+
+    const finalRole = String(roleInput || managedUser?.role || 'DOCTOR').toUpperCase();
+    const resolvedFullName =
+      extraUserInfo?.fullName ||
+      managedUser?.fullName ||
+      accountUsername;
+    const resolvedDepartment =
+      extraUserInfo?.department ||
+      managedUser?.department ||
+      (finalRole === 'DOCTOR'
+        ? 'Khoa Tim mạch'
+        : finalRole === 'ADMIN'
+        ? 'Phòng Quản trị Hệ thống'
+        : 'Điều trị ngoại trú Suy tim');
+
+    localStorage.setItem('access_token', token);
+    localStorage.setItem('user_role', finalRole);
+    localStorage.setItem('username', accountUsername);
+    localStorage.setItem('full_name', resolvedFullName);
+    localStorage.setItem('department', resolvedDepartment);
+
+    let resolvedPatientCode: string | undefined;
+    let resolvedDoctorCode: string | undefined;
+
+    if (finalRole === 'PATIENT') {
+      resolvedPatientCode = resolvePatientCodeForAccount(managedUser, accountUsername);
+      localStorage.setItem('patient_code', resolvedPatientCode);
+    } else if (finalRole === 'DOCTOR') {
+      resolvedDoctorCode =
+        extraUserInfo?.staffCode || resolveDoctorCodeForAccount(managedUser, accountUsername);
+      localStorage.setItem('doctor_code', resolvedDoctorCode);
+    }
+
+    const sessionUser = {
+      id: managedUser?.id || `session-${accountUsername}`,
+      username: accountUsername,
+      fullName: resolvedFullName,
+      email: extraUserInfo?.email || managedUser?.email || '',
+      role: finalRole,
+      department: resolvedDepartment,
+      patientCode: resolvedPatientCode,
+      staffCode: resolvedDoctorCode,
+    };
+
+    localStorage.setItem(CURRENT_USER_STORAGE_KEY, JSON.stringify(sessionUser));
+    emitStorageUpdated();
+
+    onLoginSuccess(token, finalRole, accountUsername);
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
@@ -114,18 +272,47 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
     const managedUser = findAdminManagedUser(trimmedUsername);
     const effectiveCheckName = managedUser?.username || trimmedUsername;
 
-    if (isUserLockedInAdmin(trimmedUsername) || isUserLockedInAdmin(effectiveCheckName)) {
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('user_role');
-      localStorage.removeItem('username');
+    // 1. Chặn tài khoản đang chờ Admin duyệt / cấp quyền
+    if (isUserPendingApproval(trimmedUsername) || isUserPendingApproval(effectiveCheckName)) {
+      clearSessionStorage();
       setErrorMessage(
-        'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT để mở khóa.'
+        'Tài khoản đang chờ Quản trị viên cấp quyền & kích hoạt. Vui lòng chờ Admin phê duyệt trước khi đăng nhập.'
       );
       setLoading(false);
       return;
     }
 
-    // Kiểm tra mật khẩu mới nếu Admin đã đổi mật khẩu cho tài khoản này
+    // 2. Chặn tài khoản bị khóa hoặc tạm ngưng
+    if (isUserLockedInAdmin(trimmedUsername) || isUserLockedInAdmin(effectiveCheckName)) {
+      clearSessionStorage();
+      setErrorMessage(
+        'Tài khoản này đang bị khóa hoặc tạm ngưng bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
+      );
+      setLoading(false);
+      return;
+    }
+
+    // 3. Nếu tài khoản được tạo/quản lý bởi Admin (có trong cadiocare_admin_users), kiểm tra mật khẩu (nếu có lưu)
+    if (managedUser) {
+      const overriddenPass =
+        getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
+      const expectedPass = overriddenPass !== null ? overriddenPass : managedUser.password;
+
+      if (typeof expectedPass === 'string' && expectedPass.length > 0 && password !== expectedPass) {
+        setErrorMessage('Mật khẩu không chính xác. Vui lòng kiểm tra lại.');
+        setLoading(false);
+        return;
+      }
+
+      const finalUsername = managedUser.username || trimmedUsername;
+      const finalRole = managedUser.role || 'DOCTOR';
+      const token = `admin_session_${Date.now()}`;
+      completeAuthenticatedSession(token, finalRole, finalUsername, managedUser);
+      setLoading(false);
+      return;
+    }
+
+    // 4. Kiểm tra mật khẩu override nếu có
     const overriddenPass =
       getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
 
@@ -138,21 +325,10 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
         return;
       }
 
-      const finalUsername = managedUser?.username || trimmedUsername;
-      const finalRole = managedUser?.role || localStorage.getItem('user_role') || 'DOCTOR';
+      const finalUsername = trimmedUsername;
+      const finalRole = localStorage.getItem('user_role') || 'DOCTOR';
       const token = `admin_reset_session_${Date.now()}`;
-
-      localStorage.setItem('access_token', token);
-      localStorage.setItem('user_role', finalRole);
-      localStorage.setItem('username', finalUsername);
-      if (managedUser?.departmentOrCode?.startsWith('Mã BN:')) {
-        localStorage.setItem(
-          'patient_code',
-          managedUser.departmentOrCode.replace('Mã BN:', '').trim()
-        );
-      }
-
-      onLoginSuccess(token, finalRole, finalUsername);
+      completeAuthenticatedSession(token, finalRole, finalUsername, null);
       setLoading(false);
       return;
     }
@@ -173,45 +349,63 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
       }
 
       const effectiveUsername = data.username || trimmedUsername;
+      if (
+        isUserPendingApproval(effectiveUsername) ||
+        isUserPendingApproval(trimmedUsername)
+      ) {
+        clearSessionStorage();
+        setErrorMessage(
+          'Tài khoản đang chờ Quản trị viên cấp quyền & kích hoạt trước khi đăng nhập.'
+        );
+        return;
+      }
+
       if (isUserLockedInAdmin(effectiveUsername) || isUserLockedInAdmin(trimmedUsername)) {
-        localStorage.removeItem('access_token');
-        localStorage.removeItem('user_role');
-        localStorage.removeItem('username');
+        clearSessionStorage();
         setErrorMessage(
           'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
         );
         return;
       }
 
-      const finalRole = data.role || managedUser?.role || 'DOCTOR';
-
-      localStorage.setItem('access_token', data.access_token);
-      localStorage.setItem('user_role', finalRole);
-      localStorage.setItem('username', effectiveUsername);
-
-      onLoginSuccess(data.access_token, finalRole, effectiveUsername);
+      const finalRole = data.role || 'DOCTOR';
+      completeAuthenticatedSession(data.access_token, finalRole, effectiveUsername, managedUser, {
+        fullName: data.full_name || data.fullName,
+        email: data.email,
+        department: data.department,
+        staffCode: data.staff_code || data.staffCode,
+      });
     } catch (err: any) {
+      if (
+        isUserPendingApproval(trimmedUsername) ||
+        isUserPendingApproval(effectiveCheckName)
+      ) {
+        clearSessionStorage();
+        setErrorMessage(
+          'Tài khoản đang chờ Quản trị viên cấp quyền & kích hoạt trước khi đăng nhập.'
+        );
+        return;
+      }
+
       if (isUserLockedInAdmin(trimmedUsername) || isUserLockedInAdmin(effectiveCheckName)) {
-        localStorage.removeItem('access_token');
-        localStorage.removeItem('user_role');
-        localStorage.removeItem('username');
+        clearSessionStorage();
         setErrorMessage(
           'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
         );
         return;
       }
 
-      if (trimmedUsername === 'demo' || err.message?.includes('Failed to fetch')) {
+      if (trimmedUsername === 'demo') {
         const mockToken = 'mock_jwt_token_cadiocare_2026';
-        const fallbackRole = managedUser?.role || 'DOCTOR';
-        localStorage.setItem('access_token', mockToken);
-        localStorage.setItem('user_role', fallbackRole);
-        localStorage.setItem('username', trimmedUsername || 'Người dùng Demo');
-        onLoginSuccess(mockToken, fallbackRole, trimmedUsername || 'Người dùng Demo');
+        completeAuthenticatedSession(mockToken, 'DOCTOR', 'demo', null, {
+          fullName: 'Bác sĩ Demo',
+          department: 'Khoa Tim mạch',
+          staffCode: 'BS-DEMO',
+        });
         return;
       }
 
-      setErrorMessage(err.message || 'Không thể kết nối đến máy chủ Backend.');
+      setErrorMessage(err.message || 'Không thể kết nối đến máy chủ Backend hoặc tài khoản chưa được duyệt.');
     } finally {
       setLoading(false);
     }

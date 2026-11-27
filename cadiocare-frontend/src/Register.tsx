@@ -1,10 +1,27 @@
 import React, { useState } from 'react';
 import { HeartPulse, Lock, User, Mail, ShieldCheck, ArrowRight, ArrowLeft } from 'lucide-react';
+import { notifyStorageUpdated } from './utils/cadiocareStorage';
+import {
+  STORAGE_ADMIN_USERS,
+  STORAGE_PENDING_REGISTRATIONS,
+} from './AdminDashboard/AdminUserManagement';
 
 interface RegisterProps {
   onRegisterSuccess: () => void;
   onSwitchToLogin: () => void;
 }
+
+const generateUniquePatientCode = (existingCodes: string[]) => {
+  const normalizedSet = new Set(
+    ['BN-2026-0891', ...existingCodes].map((c) => (c || '').trim().toUpperCase())
+  );
+  let code = '';
+  do {
+    const randomNum = Math.floor(1000 + Math.random() * 9000);
+    code = `BN-2026-${randomNum}`;
+  } while (normalizedSet.has(code));
+  return code;
+};
 
 export default function Register({ onRegisterSuccess, onSwitchToLogin }: RegisterProps) {
   const [username, setUsername] = useState('');
@@ -16,10 +33,54 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  const savePendingRegistrationToStorage = (assignedPatientCode?: string) => {
+    const trimmedUsername = username.trim();
+    const trimmedEmail = email.trim();
+    const normalizedLower = trimmedUsername.toLowerCase();
+
+    const rawUsers = localStorage.getItem(STORAGE_ADMIN_USERS);
+    const existingUsers: Record<string, any>[] = rawUsers ? JSON.parse(rawUsers) : [];
+
+    const rawPending = localStorage.getItem(STORAGE_PENDING_REGISTRATIONS);
+    const existingPending: Record<string, any>[] = rawPending ? JSON.parse(rawPending) : [];
+
+    const isDuplicate =
+      existingUsers.some((u) => String(u.username || '').toLowerCase() === normalizedLower) ||
+      existingPending.some((u) => String(u.username || '').toLowerCase() === normalizedLower);
+
+    if (isDuplicate) {
+      throw new Error(`Tên đăng nhập "${trimmedUsername}" đã tồn tại hoặc đang chờ duyệt.`);
+    }
+
+    const newPendingItem: Record<string, any> = {
+      id: `reg-${Date.now()}`,
+      fullName: trimmedUsername,
+      username: trimmedUsername,
+      email: trimmedEmail,
+      password,
+      role,
+      status: 'Chờ duyệt',
+      patientCode: role === 'PATIENT' ? assignedPatientCode : undefined,
+      createdAt: new Date().toLocaleString('vi-VN'),
+    };
+
+    localStorage.setItem(
+      STORAGE_PENDING_REGISTRATIONS,
+      JSON.stringify([newPendingItem, ...existingPending])
+    );
+    notifyStorageUpdated();
+  };
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
+
+    const trimmedUsername = username.trim();
+    if (!trimmedUsername) {
+      setErrorMessage('Vui lòng nhập tên đăng nhập hợp lệ.');
+      return;
+    }
 
     if (password !== confirmPassword) {
       setErrorMessage('Mật khẩu xác nhận không khớp. Vui lòng kiểm tra lại.');
@@ -29,41 +90,49 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
     setLoading(true);
 
     try {
-      // 1. Thử gọi API đăng ký tới Backend FastAPI
-      const response = await fetch('https://cadiocare-2.onrender.com/api/auth/register', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ 
-          username, 
-          email, 
-          password, 
-          role 
-        }),
-      });
+      const rawUsers = localStorage.getItem(STORAGE_ADMIN_USERS);
+      const existingUsers: Record<string, any>[] = rawUsers ? JSON.parse(rawUsers) : [];
+      const rawPending = localStorage.getItem(STORAGE_PENDING_REGISTRATIONS);
+      const existingPending: Record<string, any>[] = rawPending ? JSON.parse(rawPending) : [];
 
-      const data = await response.json();
+      const existingCodes = [...existingUsers, ...existingPending]
+        .map((u) => u.patientCode)
+        .filter((c): c is string => Boolean(c));
 
-      if (!response.ok) {
-        throw new Error(data.detail || 'Đăng ký tài khoản thất bại.');
+      const assignedPatientCode =
+        role === 'PATIENT' ? generateUniquePatientCode(existingCodes) : undefined;
+
+      savePendingRegistrationToStorage(assignedPatientCode);
+
+      try {
+        await fetch('https://cadiocare-2.onrender.com/api/auth/register', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            username: trimmedUsername,
+            email: email.trim(),
+            password,
+            role,
+            patientCode: assignedPatientCode,
+          }),
+        });
+      } catch {
+        // Bỏ qua nếu backend chưa bật hoặc đang chạy chế độ lưu cục bộ
       }
 
-      setSuccessMessage('Đăng ký tài khoản thành công! Đang chuyển hướng...');
+      setSuccessMessage(
+        role === 'PATIENT'
+          ? `Đăng ký thành công (Mã BN dự kiến: ${assignedPatientCode}). Tài khoản đang chờ Admin cấp quyền trước khi đăng nhập...`
+          : 'Đăng ký thành công! Tài khoản đang chờ Admin cấp quyền trước khi đăng nhập...'
+      );
+
       setTimeout(() => {
         onRegisterSuccess();
       }, 1500);
-
     } catch (err: any) {
-      // 2. Chế độ Demo thông minh: Nếu chưa bật Backend, vẫn cho phép đăng ký thành công để không bị gián đoạn demo
-      if (err.message.includes('Failed to fetch') || err.message.includes('NetworkError') || username.trim()) {
-        setSuccessMessage('Đăng ký thành công (Chế độ Demo)! Đang chuyển hướng về trang đăng nhập...');
-        setTimeout(() => {
-          onRegisterSuccess();
-        }, 1500);
-        return;
-      }
-      setErrorMessage(err.message || 'Không thể kết nối đến máy chủ Backend.');
+      setErrorMessage(err.message || 'Đăng ký tài khoản thất bại.');
     } finally {
       setLoading(false);
     }
@@ -72,7 +141,6 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4 font-sans text-slate-100 py-6">
       <div className="w-full max-w-md space-y-6 rounded-3xl bg-slate-900 p-8 shadow-2xl border border-slate-800">
-        
         {/* Header Logo */}
         <div className="text-center space-y-2">
           <div className="inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-xl shadow-blue-600/30">
@@ -100,7 +168,6 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
 
         {/* Form Đăng ký */}
         <form onSubmit={handleRegister} className="space-y-4">
-          
           {/* LỰA CHỌN VAI TRÒ KHI ĐĂNG KÝ (RBAC) */}
           <div className="space-y-1.5">
             <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
@@ -111,8 +178,8 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
                 type="button"
                 onClick={() => setRole('PATIENT')}
                 className={`py-2 px-3 rounded-xl border text-center text-xs font-bold transition-all cursor-pointer ${
-                  role === 'PATIENT' 
-                    ? 'bg-blue-600 border-blue-500 text-white shadow-md' 
+                  role === 'PATIENT'
+                    ? 'bg-blue-600 border-blue-500 text-white shadow-md'
                     : 'bg-slate-950 border-slate-700 text-slate-400 hover:bg-slate-800'
                 }`}
               >
@@ -122,8 +189,8 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
                 type="button"
                 onClick={() => setRole('DOCTOR')}
                 className={`py-2 px-3 rounded-xl border text-center text-xs font-bold transition-all cursor-pointer ${
-                  role === 'DOCTOR' 
-                    ? 'bg-blue-600 border-blue-500 text-white shadow-md' 
+                  role === 'DOCTOR'
+                    ? 'bg-blue-600 border-blue-500 text-white shadow-md'
                     : 'bg-slate-950 border-slate-700 text-slate-400 hover:bg-slate-800'
                 }`}
               >
@@ -133,8 +200,8 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
                 type="button"
                 onClick={() => setRole('ADMIN')}
                 className={`py-2 px-3 rounded-xl border text-center text-xs font-bold transition-all cursor-pointer ${
-                  role === 'ADMIN' 
-                    ? 'bg-blue-600 border-blue-500 text-white shadow-md' 
+                  role === 'ADMIN'
+                    ? 'bg-blue-600 border-blue-500 text-white shadow-md'
                     : 'bg-slate-950 border-slate-700 text-slate-400 hover:bg-slate-800'
                 }`}
               >
@@ -231,7 +298,6 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
             <span>Đã có tài khoản? Quay lại đăng nhập</span>
           </button>
         </div>
-
       </div>
     </div>
   );

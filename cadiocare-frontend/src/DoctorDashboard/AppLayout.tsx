@@ -63,7 +63,62 @@ interface AdminMedicalTemplate {
   fields?: TemplateFieldItem[];
 }
 
+interface ActiveDoctorSessionInfo {
+  username: string;
+  fullName: string;
+  staffCode: string;
+  department: string;
+}
+
 const MEDICAL_TEMPLATES_STORAGE_KEY = 'cadiocare_medical_templates';
+const CURRENT_USER_STORAGE_KEY = 'cadiocare_current_user';
+
+function resolveCurrentDoctorInfo(): ActiveDoctorSessionInfo {
+  try {
+    const rawUser = localStorage.getItem(CURRENT_USER_STORAGE_KEY);
+    const parsedUser = rawUser ? JSON.parse(rawUser) : null;
+
+    const username =
+      String(parsedUser?.username || localStorage.getItem('username') || '').trim();
+    const fullName =
+      String(
+        parsedUser?.fullName ||
+          parsedUser?.full_name ||
+          localStorage.getItem('full_name') ||
+          username ||
+          'Bác sĩ điều trị'
+      ).trim();
+    const staffCode =
+      String(
+        parsedUser?.staffCode ||
+          parsedUser?.employeeCode ||
+          parsedUser?.doctorCode ||
+          localStorage.getItem('doctor_code') ||
+          (username ? `BS-${username.slice(0, 6).toUpperCase()}` : 'BS-NEW')
+      ).trim();
+    const department =
+      String(
+        parsedUser?.department ||
+          localStorage.getItem('department') ||
+          'Khoa Tim mạch'
+      ).trim();
+
+    return {
+      username,
+      fullName: fullName || 'Bác sĩ điều trị',
+      staffCode: staffCode || 'BS-NEW',
+      department: department || 'Khoa Tim mạch',
+    };
+  } catch {
+    const fallbackUser = String(localStorage.getItem('username') || '').trim();
+    return {
+      username: fallbackUser,
+      fullName: fallbackUser || 'Bác sĩ điều trị',
+      staffCode: fallbackUser ? `BS-${fallbackUser.slice(0, 6).toUpperCase()}` : 'BS-NEW',
+      department: 'Khoa Tim mạch',
+    };
+  }
+}
 
 const FALLBACK_ACTIVE_TEMPLATES: AdminMedicalTemplate[] = [
   {
@@ -618,7 +673,10 @@ function DoctorVisitDetailView({
 }
 
 export default function AppLayout() {
-  const doctorName = 'BS.CKII Nguyễn Văn An';
+  const [doctorInfo, setDoctorInfo] = useState<ActiveDoctorSessionInfo>(() =>
+    resolveCurrentDoctorInfo()
+  );
+  const doctorName = doctorInfo.fullName;
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<TabId>('reception');
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -641,11 +699,18 @@ export default function AppLayout() {
 
   useEffect(() => {
     loadSharedAlerts();
-    window.addEventListener('cadiocare-storage-updated', loadSharedAlerts);
-    window.addEventListener('storage', loadSharedAlerts);
+    setDoctorInfo(resolveCurrentDoctorInfo());
+
+    const handleSync = () => {
+      loadSharedAlerts();
+      setDoctorInfo(resolveCurrentDoctorInfo());
+    };
+
+    window.addEventListener('cadiocare-storage-updated', handleSync);
+    window.addEventListener('storage', handleSync);
     return () => {
-      window.removeEventListener('cadiocare-storage-updated', loadSharedAlerts);
-      window.removeEventListener('storage', loadSharedAlerts);
+      window.removeEventListener('cadiocare-storage-updated', handleSync);
+      window.removeEventListener('storage', handleSync);
     };
   }, []);
 
@@ -687,6 +752,11 @@ export default function AppLayout() {
     localStorage.removeItem('access_token');
     localStorage.removeItem('user_role');
     localStorage.removeItem('username');
+    localStorage.removeItem('patient_code');
+    localStorage.removeItem('full_name');
+    localStorage.removeItem('doctor_code');
+    localStorage.removeItem('department');
+    localStorage.removeItem(CURRENT_USER_STORAGE_KEY);
     window.location.reload();
   };
 
@@ -800,7 +870,7 @@ export default function AppLayout() {
         {/* Sidebar Footer */}
         <div className="border-t border-slate-800 p-4 bg-slate-950/60 text-xs text-slate-400">
           <div className="flex justify-between items-center">
-            <span>Khoa: <strong className="text-slate-200">Tim mạch</strong></span>
+            <span>Khoa: <strong className="text-slate-200">{doctorInfo.department}</strong></span>
             <span className="text-[10px] bg-blue-950 text-blue-400 px-2 py-0.5 rounded-full font-bold border border-blue-900">Trực chính</span>
           </div>
         </div>
@@ -971,7 +1041,9 @@ export default function AppLayout() {
                   <p className="text-sm font-bold text-slate-800 group-hover:text-blue-600 transition-colors">
                     {doctorName}
                   </p>
-                  <p className="text-xs text-slate-500">Mã NV: BS-0428 • Khoa Tim Mạch</p>
+                  <p className="text-xs text-slate-500">
+                    Mã NV: {doctorInfo.staffCode} • {doctorInfo.department}
+                  </p>
                 </div>
                 <ChevronDown className="h-4 w-4 text-slate-400" />
               </div>

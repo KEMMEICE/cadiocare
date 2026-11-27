@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Send } from 'lucide-react';
 import {
-  appendAuditLog,
   AppointmentItem,
+  getAppointmentsForPatient,
+  getAssignedDoctorForPatient,
+  getVitalsForPatient,
   PatientVitalSubmission,
+  pushAppointmentToDoctorStorage,
   pushVitalAndAlertToStorage,
-  STORAGE_KEYS,
 } from '../utils/cadiocareStorage';
 
 interface Tab51Props {
@@ -14,19 +16,6 @@ interface Tab51Props {
   onFeedback: (msg: string) => void;
   onNewAlertNotification: (title: string) => void;
 }
-
-const DEFAULT_APPOINTMENTS: AppointmentItem[] = [
-  {
-    id: 'APT-01',
-    patientCode: 'BN-2026-0891',
-    patientName: 'Trần Minh Quân',
-    date: '2026-12-05',
-    timeSlot: '08:30 - 09:00',
-    doctorName: 'BS.CKII Nguyễn Văn An',
-    reason: 'Tái khám định kỳ suy tim & đánh giá chức năng thận',
-    status: 'Đã xác nhận',
-  },
-];
 
 const SYMPTOM_CHOICES = [
   'Khó thở khi gắng sức',
@@ -42,12 +31,16 @@ export default function Tab51ScheduleVitals({
   onFeedback,
   onNewAlertNotification,
 }: Tab51Props) {
-  const [appointments, setAppointments] = useState<AppointmentItem[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
-    if (saved) return JSON.parse(saved);
-    localStorage.setItem(STORAGE_KEYS.APPOINTMENTS, JSON.stringify(DEFAULT_APPOINTMENTS));
-    return DEFAULT_APPOINTMENTS;
-  });
+  const activePatientCode = (patientCode || localStorage.getItem('patient_code') || '').trim();
+  const activePatientName = (username || localStorage.getItem('username') || 'Bệnh nhân').trim();
+
+  const [assignedDoctor, setAssignedDoctor] = useState<string>(() =>
+    getAssignedDoctorForPatient(activePatientCode)
+  );
+
+  const [appointments, setAppointments] = useState<AppointmentItem[]>(() =>
+    getAppointmentsForPatient(activePatientCode)
+  );
 
   const [apptDate, setApptDate] = useState('2026-12-12');
   const [apptSlot, setApptSlot] = useState('09:00 - 09:30');
@@ -60,14 +53,25 @@ export default function Tab51ScheduleVitals({
   const [edemaLevel, setEdemaLevel] = useState(2);
   const [selectedSymptoms, setSelectedSymptoms] = useState<string[]>(['Khó thở khi gắng sức']);
 
-  const [vitalsHistory, setVitalsHistory] = useState<PatientVitalSubmission[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.VITALS);
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [vitalsHistory, setVitalsHistory] = useState<PatientVitalSubmission[]>(() =>
+    getVitalsForPatient(activePatientCode)
+  );
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.APPOINTMENTS, JSON.stringify(appointments));
-  }, [appointments]);
+    const refreshPatientData = () => {
+      setAssignedDoctor(getAssignedDoctorForPatient(activePatientCode));
+      setAppointments(getAppointmentsForPatient(activePatientCode));
+      setVitalsHistory(getVitalsForPatient(activePatientCode));
+    };
+
+    refreshPatientData();
+    window.addEventListener('cadiocare-storage-updated', refreshPatientData);
+    window.addEventListener('storage', refreshPatientData);
+    return () => {
+      window.removeEventListener('cadiocare-storage-updated', refreshPatientData);
+      window.removeEventListener('storage', refreshPatientData);
+    };
+  }, [activePatientCode]);
 
   const toggleSymptom = (sym: string) => {
     setSelectedSymptoms((prev) =>
@@ -77,60 +81,68 @@ export default function Tab51ScheduleVitals({
 
   const handleBookAppointment = (e: React.FormEvent) => {
     e.preventDefault();
+    const currentDoctor = getAssignedDoctorForPatient(activePatientCode);
+    setAssignedDoctor(currentDoctor);
+
     const newAppt: AppointmentItem = {
       id: `APT-${Date.now().toString().slice(-4)}`,
-      patientCode,
-      patientName: username || 'Bệnh nhân',
+      patientCode: activePatientCode,
+      patientName: activePatientName,
       date: apptDate,
       timeSlot: apptSlot,
-      doctorName: 'BS.CKII Nguyễn Văn An',
+      doctorName: currentDoctor,
       reason: apptReason,
       status: 'Chờ xác nhận',
+      createdAt: new Date().toLocaleString('vi-VN'),
     };
 
-    const updated = [newAppt, ...appointments];
-    setAppointments(updated);
-    localStorage.setItem(STORAGE_KEYS.APPOINTMENTS, JSON.stringify(updated));
+    pushAppointmentToDoctorStorage(newAppt, `${activePatientName} (${activePatientCode})`);
+    setAppointments(getAppointmentsForPatient(activePatientCode));
 
-    appendAuditLog({
-      actor: `${username} (${patientCode})`,
-      role: 'PATIENT',
-      bpcCode: '5.1',
-      action: 'Đặt lịch khám ngoại trú',
-      detail: `Ngày ${apptDate} (${apptSlot}) • Lý do: ${apptReason}`,
-    });
-
-    onFeedback('Đã đặt lịch khám và ghi nhận lên hệ thống (5.1).');
+    onFeedback(`Đã đặt lịch khám với ${currentDoctor} và đồng bộ lên hệ thống (5.1).`);
   };
 
   const handleSubmitVitals = (e: React.FormEvent) => {
     e.preventDefault();
+    const currentDoctor = getAssignedDoctorForPatient(activePatientCode);
+    setAssignedDoctor(currentDoctor);
+
     const w = parseFloat(weightKg);
     const sys = parseInt(systolicBp, 10);
     const dia = parseInt(diastolicBp, 10);
     const hr = parseInt(heartRate, 10);
 
-    const prevWeight = vitalsHistory[0]?.weightKg ?? w;
+    const currentPatientVitals = getVitalsForPatient(activePatientCode);
+    const prevWeight = currentPatientVitals[0]?.weightKg ?? w;
     const diffWeight = Number((w - prevWeight).toFixed(1));
 
     let alertType: PatientVitalSubmission['alertType'] = 'NONE';
     let alertMessage: string | undefined;
 
-    if (sys < 90 || hr > 120 || selectedSymptoms.includes('Khó thở khi nằm') || edemaLevel >= 4) {
+    if (
+      sys < 90 ||
+      hr > 120 ||
+      selectedSymptoms.includes('Khó thở khi nằm') ||
+      edemaLevel >= 4
+    ) {
       alertType = 'RED_SOS';
       alertMessage = `Cảnh báo nguy cơ cao (CN ${w} kg, HA ${sys}/${dia} mmHg, Mạch ${hr} bpm)`;
     } else if (diffWeight >= 1.5 || edemaLevel >= 3) {
       alertType = 'RED_FLUID_OVERLOAD';
-      alertMessage = `Cảnh báo biến động dịch/cân nặng (${diffWeight >= 0 ? `+${diffWeight}` : diffWeight} kg, Phù độ ${edemaLevel})`;
+      alertMessage = `Cảnh báo biến động dịch/cân nặng (${
+        diffWeight >= 0 ? `+${diffWeight}` : diffWeight
+      } kg, Phù độ ${edemaLevel})`;
     } else if (sys >= 140 || selectedSymptoms.length > 0) {
       alertType = 'YELLOW_BP_HIGH';
-      alertMessage = `Cần theo dõi thêm (HA ${sys}/${dia} mmHg, ${selectedSymptoms.join(', ') || 'không triệu chứng'})`;
+      alertMessage = `Cần theo dõi thêm (HA ${sys}/${dia} mmHg, ${
+        selectedSymptoms.join(', ') || 'không triệu chứng'
+      })`;
     }
 
     const submission: PatientVitalSubmission = {
       id: `VIT-${Date.now().toString().slice(-4)}`,
-      patientCode,
-      patientName: username || 'Bệnh nhân',
+      patientCode: activePatientCode,
+      patientName: activePatientName,
       recordedAt: new Date().toLocaleString('vi-VN'),
       weightKg: w,
       systolicBp: sys,
@@ -142,15 +154,17 @@ export default function Tab51ScheduleVitals({
       alertMessage,
     };
 
-    pushVitalAndAlertToStorage(submission, `${username} (${patientCode})`);
-    setVitalsHistory((prev) => [submission, ...prev]);
+    pushVitalAndAlertToStorage(submission, `${activePatientName} (${activePatientCode})`);
+    setVitalsHistory(getVitalsForPatient(activePatientCode));
 
     if (alertMessage) {
-      onNewAlertNotification(`${alertMessage} — Đã gửi tới Bác sĩ điều trị`);
+      onNewAlertNotification(
+        `${activePatientName} (${activePatientCode}) • ${currentDoctor}: ${alertMessage}`
+      );
     }
 
     onFeedback(
-      'Đã gửi chỉ số sức khỏe lên localStorage, đồng bộ sang hàng đợi Bác sĩ và ghi vào Nhật ký hoạt động.'
+      `Đã gửi chỉ số của ${activePatientName} (${activePatientCode}) tới ${currentDoctor} và đồng bộ danh sách bệnh nhân.`
     );
   };
 
@@ -160,13 +174,25 @@ export default function Tab51ScheduleVitals({
         onSubmit={handleSubmitVitals}
         className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-sm"
       >
-        <h2 className="text-sm font-bold text-slate-900 border-b border-slate-100 pb-2.5">
-          5.1 • Ghi nhận chỉ số sức khỏe tại nhà & gửi tới Bác sĩ
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">
+              5.1 • Ghi nhận chỉ số sức khỏe tại nhà & gửi tới Bác sĩ
+            </h2>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Bác sĩ phụ trách: <strong className="text-slate-800">{assignedDoctor}</strong>
+            </p>
+          </div>
+          <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700">
+            {activePatientName} • {activePatientCode}
+          </span>
+        </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Cân nặng (kg)</label>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Cân nặng (kg)
+            </label>
             <input
               type="number"
               step="0.1"
@@ -177,7 +203,9 @@ export default function Tab51ScheduleVitals({
             />
           </div>
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">HA tâm thu (mmHg)</label>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              HA tâm thu (mmHg)
+            </label>
             <input
               type="number"
               required
@@ -187,7 +215,9 @@ export default function Tab51ScheduleVitals({
             />
           </div>
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">HA tâm trương (mmHg)</label>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              HA tâm trương (mmHg)
+            </label>
             <input
               type="number"
               required
@@ -197,7 +227,9 @@ export default function Tab51ScheduleVitals({
             />
           </div>
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Nhịp tim (bpm)</label>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Nhịp tim (bpm)
+            </label>
             <input
               type="number"
               required
@@ -257,11 +289,19 @@ export default function Tab51ScheduleVitals({
 
         {vitalsHistory.length > 0 && (
           <div className="pt-2 border-t border-slate-100 space-y-2">
-            <div className="text-xs font-bold text-slate-700">Lịch sử đã gửi ({vitalsHistory.length})</div>
+            <div className="text-xs font-bold text-slate-700">
+              Lịch sử đã gửi ({vitalsHistory.length})
+            </div>
             {vitalsHistory.slice(0, 3).map((v) => (
-              <div key={v.id} className="rounded-lg bg-slate-50 p-2.5 text-xs border border-slate-200">
-                <strong>{v.recordedAt}</strong> • {v.weightKg} kg • HA {v.systolicBp}/{v.diastolicBp} mmHg • Mạch {v.heartRate} bpm
-                {v.alertMessage && <div className="text-rose-700 font-medium mt-0.5">{v.alertMessage}</div>}
+              <div
+                key={v.id}
+                className="rounded-lg bg-slate-50 p-2.5 text-xs border border-slate-200"
+              >
+                <strong>{v.recordedAt}</strong> • {v.weightKg} kg • HA {v.systolicBp}/{v.diastolicBp}{' '}
+                mmHg • Mạch {v.heartRate} bpm
+                {v.alertMessage && (
+                  <div className="text-rose-700 font-medium mt-0.5">{v.alertMessage}</div>
+                )}
               </div>
             ))}
           </div>
@@ -269,14 +309,19 @@ export default function Tab51ScheduleVitals({
       </form>
 
       <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-sm">
-        <h2 className="text-sm font-bold text-slate-900 border-b border-slate-100 pb-2.5">
-          5.1 • Đặt lịch & theo dõi lịch khám
-        </h2>
+        <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+          <h2 className="text-sm font-bold text-slate-900">
+            5.1 • Đặt lịch & theo dõi lịch khám
+          </h2>
+          <span className="text-[11px] font-medium text-slate-500">{assignedDoctor}</span>
+        </div>
 
         <form onSubmit={handleBookAppointment} className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Ngày khám</label>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Ngày khám
+              </label>
               <input
                 type="date"
                 required
@@ -286,7 +331,9 @@ export default function Tab51ScheduleVitals({
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Khung giờ</label>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Khung giờ
+              </label>
               <select
                 value={apptSlot}
                 onChange={(e) => setApptSlot(e.target.value)}
@@ -300,7 +347,9 @@ export default function Tab51ScheduleVitals({
             </div>
           </div>
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Lý do khám</label>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Lý do khám
+            </label>
             <input
               type="text"
               required
