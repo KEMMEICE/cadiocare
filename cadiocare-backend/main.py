@@ -1,108 +1,387 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from fastapi import BackgroundTasks, FastAPI, HTTPException, status, Depends
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, conint, condecimal, EmailStr
+from pydantic import BaseModel, EmailStr, Field, condecimal, conint
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 # Import cấu hình database và models của nhóm
+from auth import (
+    authenticate_user_login,
+    create_access_token,
+    find_user_by_identifier,
+    get_password_hash,
+)
 from database import engine, get_db
 from models import Base, User
-from auth import verify_password, create_access_token, get_password_hash
 
 # Khởi tạo tự động các bảng trong Database khi chạy app
 Base.metadata.create_all(bind=engine)
 
+
+def ensure_user_columns() -> None:
+    """Tự động bổ sung cột còn thiếu cho bảng users nếu bảng đã tồn tại từ trước."""
+    desired_columns = {
+        "full_name": "VARCHAR(120)",
+        "department_or_code": "VARCHAR(120)",
+        "patient_code": "VARCHAR(50)",
+        "assigned_doctor": "VARCHAR(120)",
+        "status": "VARCHAR(30) DEFAULT 'Hoạt động'",
+    }
+    try:
+        with engine.begin() as conn:
+            dialect = engine.dialect.name
+            if dialect == "sqlite":
+                rows = conn.execute(text("PRAGMA table_info(users)")).fetchall()
+                existing = {row[1] for row in rows}
+                for col_name, col_type in desired_columns.items():
+                    if col_name not in existing:
+                        conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}"))
+            elif dialect == "postgresql":
+                for col_name, col_type in desired_columns.items():
+                    conn.execute(
+                        text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+                    )
+    except Exception as exc:
+        print(f"[DB MIGRATION WARNING] {exc}")
+
+
+ensure_user_columns()
+
 app = FastAPI(
     title="CADIOCARE Backend API",
     description="Hệ thống Quản lý & Giám sát Bệnh nhân Suy tim - Bệnh viện Hữu Nghị",
-    version="2.4.0",
+    version="2.5.0",
 )
 
 # Cấu hình CORS để cho phép Frontend (Vercel & Localhost) gọi API thành công tuyệt đối
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Cho phép mọi nguồn gọi API
+    allow_origins=["*"],
     allow_credentials=True,
-    allow_methods=["*"],  # Cho phép tất cả các phương thức (GET, POST, PUT, DELETE...)
-    allow_headers=["*"],  # Cho phép tất cả các header
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
+
+
+def serialize_user(u: User) -> Dict[str, Any]:
+    status_val = getattr(u, "status", None)
+    if not status_val:
+        status_val = "Hoạt động" if getattr(u, "is_active", True) else "Bị khóa"
+    dept_or_code = getattr(u, "department_or_code", None) or (
+        f"Mã BN: {u.patient_code}"
+        if getattr(u, "patient_code", None)
+        else ("Phòng Công nghệ Thông tin" if u.role == "ADMIN" else "Khoa Tim Mạch")
+    )
+    return {
+        "id": str(u.id),
+        "username": u.username,
+        "fullName": getattr(u, "full_name", None) or u.username,
+        "email": u.email,
+        "role": str(u.role or "PATIENT").upper(),
+        "departmentOrCode": dept_or_code,
+        "patientCode": getattr(u, "patient_code", None),
+        "assignedDoctor": getattr(u, "assigned_doctor", None),
+        "status": status_val,
+        "is_active": getattr(u, "is_active", True),
+        "source": "LOCAL",
+    }
+
+
+# ============================================================================
+# AUTHENTICATION & ACCOUNT SYNC APIs
+# ============================================================================
 
 class LoginRequest(BaseModel):
     username: str
     password: str
 
+
 @app.post("/api/auth/login")
 def login_for_access_token(form_data: LoginRequest, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.username == form_data.username).first()
-    
-    if not user or not user.is_active:
+    result = authenticate_user_login(db, User, form_data.username, form_data.password)
+    if not result.get("ok"):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Tên đăng nhập không tồn tại hoặc tài khoản đã bị khóa.",
+            status_code=result.get("status_code", status.HTTP_401_UNAUTHORIZED),
+            detail=result.get("detail", "Đăng nhập thất bại."),
         )
-    
-    # Kiểm tra mật khẩu mã hóa bcrypt chính xác
-    if not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Mật khẩu không chính xác.",
-        )
-    
-    # Cấp phát JWT token kèm phân quyền vai trò (role)
-    access_token = create_access_token(data={"sub": user.username, "role": user.role})
-    
     return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "role": user.role,
-        "username": user.username,
-        "full_name": user.email
+        "access_token": result["access_token"],
+        "token_type": result["token_type"],
+        "role": result["role"],
+        "username": result["username"],
+        "full_name": result["full_name"],
+        "email": result["email"],
+        "department": result["department"],
+        "departmentOrCode": result["departmentOrCode"],
+        "patient_code": result["patient_code"],
     }
 
 
-# ============================================================================
-# API BỔ SUNG: POST /api/auth/register - Đăng ký tài khoản người dùng mới
-# ============================================================================
 class RegisterRequest(BaseModel):
     username: str
     email: EmailStr
     password: str
     role: str = "PATIENT"
+    full_name: Optional[str] = None
+    department_or_code: Optional[str] = None
+    patient_code: Optional[str] = None
 
-@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED, summary="Đăng ký tài khoản mới trên hệ thống")
+
+@app.post(
+    "/api/auth/register",
+    status_code=status.HTTP_201_CREATED,
+    summary="Đăng ký tài khoản mới trên hệ thống",
+)
 def register_user(form_data: RegisterRequest, db: Session = Depends(get_db)):
-    """
-    Tiếp nhận thông tin đăng ký tài khoản (mặc định role là PATIENT),
-    kiểm tra trùng lặp, mã hóa mật khẩu bằng bcrypt và lưu vào PostgreSQL.
-    """
-    existing_user = db.query(User).filter(User.username == form_data.username).first()
+    existing_user = (
+        db.query(User)
+        .filter(
+            or_(
+                func.lower(User.username) == form_data.username.strip().lower(),
+                func.lower(User.email) == form_data.email.strip().lower(),
+            )
+        )
+        .first()
+    )
     if existing_user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Tên đăng nhập này đã tồn tại trên hệ thống."
+            detail="Tên đăng nhập hoặc email này đã tồn tại trên hệ thống.",
         )
-    
-    hashed_pwd = get_password_hash(form_data.password)
-    
+
     new_user = User(
-        username=form_data.username,
-        email=form_data.email,
-        hashed_password=hashed_pwd,
-        role=form_data.role,
-        is_active=True
+        username=form_data.username.strip(),
+        email=form_data.email.strip(),
+        hashed_password=get_password_hash(form_data.password),
+        role=form_data.role.strip().upper() or "PATIENT",
+        is_active=True,
     )
-    
+    if hasattr(new_user, "full_name"):
+        new_user.full_name = (form_data.full_name or form_data.username).strip()
+    if hasattr(new_user, "department_or_code") and form_data.department_or_code:
+        new_user.department_or_code = form_data.department_or_code.strip()
+    if hasattr(new_user, "patient_code") and form_data.patient_code:
+        new_user.patient_code = form_data.patient_code.strip().upper()
+    if hasattr(new_user, "status"):
+        new_user.status = "Hoạt động"
+
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
-    
+
     return {
         "status": "success",
         "message": "Đăng ký tài khoản thành công.",
         "username": new_user.username,
         "email": new_user.email,
-        "role": new_user.role
+        "role": new_user.role,
+        "user": serialize_user(new_user),
+    }
+
+
+@app.get("/api/admin/users", summary="Lấy danh sách toàn bộ tài khoản từ database")
+@app.get("/api/users", summary="Lấy danh sách tài khoản")
+def get_admin_users(role: Optional[str] = None, db: Session = Depends(get_db)):
+    query = db.query(User)
+    if role:
+        query = query.filter(func.upper(User.role) == role.strip().upper())
+    users = query.order_by(User.id.desc()).all()
+    items = [serialize_user(u) for u in users]
+    return {"status": "success", "users": items, "data": items}
+
+
+class ApproveUserPayload(BaseModel):
+    registrationId: Optional[str] = None
+    username: str
+    fullName: Optional[str] = None
+    email: Optional[str] = None
+    password: Optional[str] = None
+    role: str = "DOCTOR"
+    departmentOrCode: Optional[str] = None
+    patientCode: Optional[str] = None
+    assignedDoctor: Optional[str] = None
+
+
+@app.post(
+    "/api/admin/users/approve",
+    summary="Tạo hoặc cấp quyền tài khoản chính thức trên database",
+)
+def approve_user_account(payload: ApproveUserPayload, db: Session = Depends(get_db)):
+    clean_username = payload.username.strip()
+    if not clean_username:
+        raise HTTPException(status_code=400, detail="Thiếu tên đăng nhập.")
+
+    existing = find_user_by_identifier(db, User, clean_username)
+    final_role = (payload.role or "DOCTOR").strip().upper()
+    final_email = (
+        (payload.email or "").strip()
+        or (existing.email if existing else "")
+        or f"{clean_username.lower()}@cadiocare.local"
+    )
+
+    if existing:
+        existing.role = final_role
+        existing.is_active = True
+        if payload.password and len(payload.password.strip()) >= 6:
+            existing.hashed_password = get_password_hash(payload.password.strip())
+        if hasattr(existing, "full_name") and payload.fullName:
+            existing.full_name = payload.fullName.strip()
+        if hasattr(existing, "department_or_code") and payload.departmentOrCode:
+            existing.department_or_code = payload.departmentOrCode.strip()
+        if hasattr(existing, "patient_code") and payload.patientCode:
+            existing.patient_code = payload.patientCode.strip().upper()
+        if hasattr(existing, "assigned_doctor") and payload.assignedDoctor:
+            existing.assigned_doctor = payload.assignedDoctor.strip()
+        if hasattr(existing, "status"):
+            existing.status = "Hoạt động"
+        db.commit()
+        db.refresh(existing)
+        target_user = existing
+    else:
+        raw_pass = payload.password if (payload.password and len(payload.password) >= 6) else "Cadiocare@2026"
+        new_user = User(
+            username=clean_username,
+            email=final_email,
+            hashed_password=get_password_hash(raw_pass),
+            role=final_role,
+            is_active=True,
+        )
+        if hasattr(new_user, "full_name"):
+            new_user.full_name = (payload.fullName or clean_username).strip()
+        if hasattr(new_user, "department_or_code") and payload.departmentOrCode:
+            new_user.department_or_code = payload.departmentOrCode.strip()
+        if hasattr(new_user, "patient_code") and payload.patientCode:
+            new_user.patient_code = payload.patientCode.strip().upper()
+        if hasattr(new_user, "assigned_doctor") and payload.assignedDoctor:
+            new_user.assigned_doctor = payload.assignedDoctor.strip()
+        if hasattr(new_user, "status"):
+            new_user.status = "Hoạt động"
+
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+        target_user = new_user
+
+    return {
+        "status": "success",
+        "message": f"Đã cấp quyền {final_role} cho {target_user.username}.",
+        "user": serialize_user(target_user),
+    }
+
+
+class ResetPasswordPayload(BaseModel):
+    userId: Optional[str] = None
+    username: Optional[str] = None
+    newPassword: Optional[str] = None
+    password: Optional[str] = None
+
+
+def _apply_password_reset(
+    db: Session,
+    identifier_from_path: Optional[str],
+    payload: ResetPasswordPayload,
+) -> Dict[str, Any]:
+    raw_new_pwd = (payload.newPassword or payload.password or "").strip()
+    if len(raw_new_pwd) < 6:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mật khẩu mới phải có tối thiểu 6 ký tự.",
+        )
+
+    target_user: Optional[User] = None
+    for candidate in [identifier_from_path, payload.username, payload.userId]:
+        if not candidate:
+            continue
+        c_str = str(candidate).strip()
+        if c_str.isdigit():
+            target_user = db.query(User).filter(User.id == int(c_str)).first()
+            if target_user:
+                break
+        target_user = find_user_by_identifier(db, User, c_str)
+        if target_user:
+            break
+
+    if not target_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tài khoản cần đổi mật khẩu trên hệ thống.",
+        )
+
+    target_user.hashed_password = get_password_hash(raw_new_pwd)
+    db.commit()
+    db.refresh(target_user)
+
+    return {
+        "status": "success",
+        "message": f"Đã cập nhật mật khẩu mới cho tài khoản {target_user.username}.",
+        "username": target_user.username,
+    }
+
+
+@app.post(
+    "/api/admin/users/{user_id}/reset-password",
+    summary="Admin đặt lại mật khẩu theo ID hoặc username",
+)
+def reset_user_password_by_id(
+    user_id: str,
+    payload: ResetPasswordPayload,
+    db: Session = Depends(get_db),
+):
+    return _apply_password_reset(db, user_id, payload)
+
+
+@app.post(
+    "/api/admin/users/reset-password",
+    summary="Admin đặt lại mật khẩu theo username/userId trong body",
+)
+def reset_user_password_body(
+    payload: ResetPasswordPayload,
+    db: Session = Depends(get_db),
+):
+    return _apply_password_reset(db, None, payload)
+
+
+class UpdateUserStatusPayload(BaseModel):
+    isActive: Optional[bool] = None
+    status: Optional[str] = None
+
+
+@app.patch(
+    "/api/admin/users/{username}/status",
+    summary="Khóa hoặc mở khóa tài khoản trên database",
+)
+def update_user_status(
+    username: str,
+    payload: UpdateUserStatusPayload,
+    db: Session = Depends(get_db),
+):
+    target_user = find_user_by_identifier(db, User, username)
+    if not target_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tài khoản.",
+        )
+
+    if payload.isActive is not None:
+        active = bool(payload.isActive)
+    elif payload.status:
+        active = payload.status.strip().lower() != "bị khóa"
+    else:
+        active = not bool(target_user.is_active)
+
+    target_user.is_active = active
+    if hasattr(target_user, "status"):
+        target_user.status = "Hoạt động" if active else "Bị khóa"
+
+    db.commit()
+    db.refresh(target_user)
+
+    return {
+        "status": "success",
+        "message": f"Đã cập nhật trạng thái tài khoản {target_user.username}.",
+        "user": serialize_user(target_user),
     }
 
 
@@ -231,7 +510,7 @@ def acknowledge_alert(id: str, doctor_id: str = "DOC-2026-001"):
 @app.post("/etl/normalize", summary="Chuẩn hóa gói tin HIS/EMR, LIS, PACS sang 211 biến snake_case")
 def normalize_etl_payload(payload: EtlRawPayload):
     raw = payload.raw_data
-    
+
     normalized_variables = {
         "patient_id": payload.patient_id,
         "encounter_id": payload.encounter_id,
