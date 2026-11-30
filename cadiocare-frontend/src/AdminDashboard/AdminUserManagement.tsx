@@ -185,7 +185,12 @@ function normalizeRole(rawRole: unknown): UserRole {
   return 'PATIENT';
 }
 
-function mapRawPatientToManagedUser(p: any, idx: number, lockedSet: Set<string>): ManagedUser | null {
+function mapRawUserToManagedUser(
+  p: any,
+  idx: number,
+  lockedSet: Set<string>,
+  defaultSource: 'LOCAL' | 'BACKEND_PATIENT' = 'BACKEND_PATIENT'
+): ManagedUser | null {
   if (!p || typeof p !== 'object') return null;
   const patientCode = String(p.patientCode ?? p.patient_code ?? p.code ?? '')
     .trim()
@@ -204,23 +209,68 @@ function mapRawPatientToManagedUser(p: any, idx: number, lockedSet: Set<string>)
 
   const role = normalizeRole(p.role || 'PATIENT');
   const resolvedCode = patientCode || extractPatientCodeFromUser({ username: finalUsername });
+  const assignedDoctor =
+    role === 'PATIENT'
+      ? String(p.assignedDoctor ?? p.assigned_doctor ?? '').trim() ||
+        getAssignedDoctorForPatient(resolvedCode)
+      : undefined;
 
   return {
-    id: String(p.id ?? p._id ?? `be-pt-${idx}-${finalUsername}`),
+    id: String(p.id ?? p._id ?? `${defaultSource.toLowerCase()}-${idx}-${finalUsername}`),
     username: finalUsername,
     fullName,
     email: String(
-      p.email ?? `${(resolvedCode || finalUsername).toString().toLowerCase()}@patient.cadiocare.local`
+      p.email ?? `${(resolvedCode || finalUsername).toString().toLowerCase()}@cadiocare.local`
     ),
     role,
-    departmentOrCode: resolvedCode
-      ? `Mã BN: ${resolvedCode}`
-      : String(p.department || 'Theo dõi ngoại trú Suy tim'),
+    departmentOrCode: String(
+      p.departmentOrCode ??
+        p.department_or_code ??
+        (resolvedCode
+          ? `Mã BN: ${resolvedCode}`
+          : p.department || (role === 'PATIENT' ? 'Theo dõi ngoại trú Suy tim' : 'Khoa Tim Mạch'))
+    ),
     patientCode: resolvedCode,
-    assignedDoctor: role === 'PATIENT' ? getAssignedDoctorForPatient(resolvedCode) : undefined,
+    assignedDoctor,
     status: isLocked ? 'Bị khóa' : 'Hoạt động',
-    source: 'BACKEND_PATIENT',
+    source: p.source === 'LOCAL' ? 'LOCAL' : defaultSource,
   };
+}
+
+// Lấy toàn bộ danh sách tài khoản từ Backend nếu có route /api/admin/users hoặc /api/users
+async function fetchAllBackendUsers(lockedSet: Set<string>): Promise<ManagedUser[]> {
+  const token = localStorage.getItem('access_token');
+  const headers: HeadersInit = {
+    Accept: 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  for (const path of ['/api/admin/users', '/api/users']) {
+    try {
+      const res = await fetch(`${API_BASE_URL}${path}`, { headers });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const rawList = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.users)
+        ? data.users
+        : Array.isArray(data?.data)
+        ? data.data
+        : [];
+
+      const mapped = rawList
+        .map((item: any, idx: number) => mapRawUserToManagedUser(item, idx, lockedSet, 'LOCAL'))
+        .filter((u: ManagedUser | null): u is ManagedUser => Boolean(u));
+
+      if (mapped.length > 0) {
+        return mapped;
+      }
+    } catch {
+      // Thử endpoint kế tiếp
+    }
+  }
+
+  return [];
 }
 
 // Hàm lấy tài khoản bệnh nhân từ Backend (có fallback nếu endpoint chưa bật hoặc offline)
@@ -249,7 +299,9 @@ async function fetchBackendPatientAccounts(lockedSet: Set<string>): Promise<Mana
         : [];
 
       const mapped = rawList
-        .map((item: any, idx: number) => mapRawPatientToManagedUser(item, idx, lockedSet))
+        .map((item: any, idx: number) =>
+          mapRawUserToManagedUser(item, idx, lockedSet, 'BACKEND_PATIENT')
+        )
         .filter((u: ManagedUser | null): u is ManagedUser => {
           if (!u) return false;
           if (path === '/api/auth/users') return u.role === 'PATIENT';
@@ -386,34 +438,57 @@ export default function AdminUserManagement() {
     []
   );
 
-  // Đồng bộ tài khoản bệnh nhân từ Backend
+  // Đồng bộ tài khoản từ Backend (cả danh sách user nếu có và danh sách bệnh nhân)
   const loadBackendPatients = useCallback(async () => {
     setLoadingPatients(true);
     const lockedSet = getLockedSetFromStorage();
-    const backendPatients = await fetchBackendPatientAccounts(lockedSet);
+    const [backendAllUsers, backendPatients] = await Promise.all([
+      fetchAllBackendUsers(lockedSet),
+      fetchBackendPatientAccounts(lockedSet),
+    ]);
 
     setUsers((prev) => {
-      const nonBackend = prev
-        .filter((u) => u.source !== 'BACKEND_PATIENT')
-        .map((u) => {
-          const code = extractPatientCodeFromUser(u);
-          return {
-            ...u,
-            patientCode: code || u.patientCode,
-            assignedDoctor:
-              u.role === 'PATIENT'
-                ? getAssignedDoctorForPatient(code) || u.assignedDoctor
-                : undefined,
-            status: lockedSet.has(u.username.trim().toLowerCase())
-              ? ('Bị khóa' as AccountStatus)
-              : u.status,
-          };
+      const mergedMap = new Map<string, ManagedUser>();
+
+      for (const u of prev) {
+        const key = u.username.trim().toLowerCase();
+        if (!key) continue;
+        const code = extractPatientCodeFromUser(u);
+        mergedMap.set(key, {
+          ...u,
+          patientCode: code || u.patientCode,
+          assignedDoctor:
+            u.role === 'PATIENT'
+              ? getAssignedDoctorForPatient(code) || u.assignedDoctor
+              : undefined,
+          status: lockedSet.has(key) ? ('Bị khóa' as AccountStatus) : u.status,
         });
-      const existingKeys = new Set(nonBackend.map((u) => u.username.toLowerCase()));
-      const mergedPatients = backendPatients.filter(
-        (bp) => !existingKeys.has(bp.username.toLowerCase())
-      );
-      const next = [...nonBackend, ...mergedPatients];
+      }
+
+      for (const bu of backendAllUsers) {
+        const key = bu.username.trim().toLowerCase();
+        if (!key) continue;
+        const prevItem = mergedMap.get(key);
+        const code = extractPatientCodeFromUser(bu) || prevItem?.patientCode;
+        mergedMap.set(key, {
+          ...prevItem,
+          ...bu,
+          patientCode: code,
+          assignedDoctor:
+            bu.role === 'PATIENT'
+              ? bu.assignedDoctor || prevItem?.assignedDoctor || getAssignedDoctorForPatient(code)
+              : undefined,
+          status: lockedSet.has(key) ? ('Bị khóa' as AccountStatus) : bu.status,
+        });
+      }
+
+      for (const bp of backendPatients) {
+        const key = bp.username.trim().toLowerCase();
+        if (!key || mergedMap.has(key)) continue;
+        mergedMap.set(key, bp);
+      }
+
+      const next = Array.from(mergedMap.values());
       localStorage.setItem(STORAGE_ADMIN_USERS, JSON.stringify(next));
       writeLockedUsersList(next);
       notifyStorageUpdated();
@@ -508,8 +583,9 @@ export default function AdminUserManagement() {
     }
 
     const token = localStorage.getItem('access_token');
+    let syncedToServer = false;
     try {
-      await fetch(`${API_BASE_URL}/api/admin/users/approve`, {
+      const res = await fetch(`${API_BASE_URL}/api/admin/users/approve`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -518,15 +594,18 @@ export default function AdminUserManagement() {
         body: JSON.stringify({
           registrationId: approvingReg.id,
           username: approvingReg.username,
+          fullName: approvingReg.fullName,
           email: approvingReg.email,
+          password: approvingReg.password,
           role: grantRole,
           departmentOrCode: finalDeptOrCode,
           patientCode: finalPatientCode,
           assignedDoctor: grantRole === 'PATIENT' ? chosenDoctor : undefined,
         }),
       });
+      syncedToServer = res.ok;
     } catch {
-      // Vẫn lưu cục bộ nếu backend chưa có route này
+      syncedToServer = false;
     }
 
     const createdUser: ManagedUser = {
@@ -560,10 +639,14 @@ export default function AdminUserManagement() {
       }`,
     });
 
+    const baseMsg = finalPatientCode
+      ? `Đã cấp quyền PATIENT (${finalPatientCode}) cho ${createdUser.fullName} — Bác sĩ phụ trách: ${chosenDoctor}.`
+      : `Đã cấp quyền ${grantRole} và kích hoạt tài khoản cho ${createdUser.fullName}.`;
+
     setBannerMsg(
-      finalPatientCode
-        ? `Đã cấp quyền PATIENT (${finalPatientCode}) cho ${createdUser.fullName} — Bác sĩ phụ trách: ${chosenDoctor}.`
-        : `Đã cấp quyền ${grantRole} và kích hoạt tài khoản cho ${createdUser.fullName}.`
+      syncedToServer
+        ? baseMsg
+        : `${baseMsg} (Lưu trên trình duyệt hiện tại; Backend chưa bật API duyệt tài khoản nên máy khác có thể chưa tự thấy).`
     );
     setApprovingReg(null);
   };
@@ -621,33 +704,58 @@ export default function AdminUserManagement() {
       const rawOverrides = localStorage.getItem(STORAGE_PASSWORD_OVERRIDES);
       const overrides = rawOverrides ? JSON.parse(rawOverrides) : {};
       overrides[unameKey] = cleanPassword;
+      if (passwordTargetUser.id) overrides[passwordTargetUser.id] = cleanPassword;
       localStorage.setItem(STORAGE_PASSWORD_OVERRIDES, JSON.stringify(overrides));
     } catch (err) {
       console.error('Lỗi lưu mật khẩu ghi đè:', err);
     }
 
     const token = localStorage.getItem('access_token');
-    try {
-      await fetch(
-        `${API_BASE_URL}/api/admin/users/${encodeURIComponent(passwordTargetUser.id)}/reset-password`,
-        {
-          method: 'POST',
+    let syncedWithServer = false;
+
+    const endpoints = [
+      {
+        url: `${API_BASE_URL}/api/admin/users/${encodeURIComponent(passwordTargetUser.id)}/reset-password`,
+        method: 'POST',
+      },
+      {
+        url: `${API_BASE_URL}/api/admin/users/reset-password`,
+        method: 'POST',
+      },
+      {
+        url: `${API_BASE_URL}/api/users/${encodeURIComponent(passwordTargetUser.id)}/password`,
+        method: 'PUT',
+      },
+    ];
+
+    for (const ep of endpoints) {
+      try {
+        const res = await fetch(ep.url, {
+          method: ep.method,
           headers: {
             'Content-Type': 'application/json',
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({
+            userId: passwordTargetUser.id,
             username: passwordTargetUser.username,
             newPassword: cleanPassword,
+            password: cleanPassword,
           }),
+        });
+        if (res.ok) {
+          syncedWithServer = true;
+          break;
         }
-      );
-    } catch {
-      // Vẫn lưu cục bộ nếu backend chưa có route này
+      } catch {
+        // Thử endpoint kế tiếp
+      }
     }
 
     const nextUsers = users.map((u) =>
-      u.id === passwordTargetUser.id ? { ...u, password: cleanPassword } : u
+      u.id === passwordTargetUser.id || u.username.trim().toLowerCase() === unameKey
+        ? { ...u, password: cleanPassword }
+        : u
     );
     const nextResets = activeResetReqId
       ? resetRequests.map((r) =>
@@ -667,7 +775,11 @@ export default function AdminUserManagement() {
       detail: `Tài khoản ${passwordTargetUser.username} (${passwordTargetUser.fullName})`,
     });
 
-    setBannerMsg(`Đã cập nhật mật khẩu mới cho tài khoản ${passwordTargetUser.username}.`);
+    setBannerMsg(
+      syncedWithServer
+        ? `Đã cập nhật mật khẩu mới cho tài khoản ${passwordTargetUser.username} và đồng bộ lên server.`
+        : `Đã cập nhật mật khẩu mới cho ${passwordTargetUser.username} trên trình duyệt này. Lưu ý: Backend chưa phản hồi API đổi mật khẩu nên máy khác vẫn đang dùng mật khẩu cũ.`
+    );
     setPasswordTargetUser(null);
     setActiveResetReqId(null);
     setNewPassword('');

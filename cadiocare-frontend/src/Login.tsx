@@ -15,6 +15,8 @@ interface LoginProps {
   onSwitchToRegister?: () => void;
 }
 
+const API_BASE_URL = 'https://cadiocare-2.onrender.com';
+
 const LOCKED_USERS_STORAGE_KEY = 'cadiocare_locked_users';
 const ADMIN_USERS_STORAGE_KEY = 'cadiocare_admin_users';
 const PENDING_REGISTRATIONS_STORAGE_KEY = 'cadiocare_pending_registrations';
@@ -60,7 +62,8 @@ function findAdminManagedUser(usernameInput: string): any | null {
       list.find(
         (u: any) =>
           String(u?.username || '').trim().toLowerCase() === normalized ||
-          String(u?.email || '').trim().toLowerCase() === normalized
+          String(u?.email || '').trim().toLowerCase() === normalized ||
+          String(u?.patientCode || '').trim().toLowerCase() === normalized
       ) || null
     );
   } catch {
@@ -210,18 +213,22 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
     roleInput: string,
     accountUsername: string,
     managedUser: any | null,
-    extraUserInfo?: { fullName?: string; email?: string; department?: string; staffCode?: string }
+    extraUserInfo?: {
+      fullName?: string;
+      email?: string;
+      department?: string;
+      staffCode?: string;
+      patientCode?: string;
+    }
   ) => {
     clearSessionStorage();
 
     const finalRole = String(roleInput || managedUser?.role || 'DOCTOR').toUpperCase();
-    const resolvedFullName =
-      extraUserInfo?.fullName ||
-      managedUser?.fullName ||
-      accountUsername;
+    const resolvedFullName = extraUserInfo?.fullName || managedUser?.fullName || accountUsername;
     const resolvedDepartment =
       extraUserInfo?.department ||
       managedUser?.department ||
+      managedUser?.departmentOrCode ||
       (finalRole === 'DOCTOR'
         ? 'Khoa Tim mạch'
         : finalRole === 'ADMIN'
@@ -238,7 +245,8 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
     let resolvedDoctorCode: string | undefined;
 
     if (finalRole === 'PATIENT') {
-      resolvedPatientCode = resolvePatientCodeForAccount(managedUser, accountUsername);
+      resolvedPatientCode =
+        extraUserInfo?.patientCode || resolvePatientCodeForAccount(managedUser, accountUsername);
       localStorage.setItem('patient_code', resolvedPatientCode);
     } else if (finalRole === 'DOCTOR') {
       resolvedDoctorCode =
@@ -292,49 +300,9 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
       return;
     }
 
-    // 3. Nếu tài khoản được tạo/quản lý bởi Admin (có trong cadiocare_admin_users), kiểm tra mật khẩu (nếu có lưu)
-    if (managedUser) {
-      const overriddenPass =
-        getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
-      const expectedPass = overriddenPass !== null ? overriddenPass : managedUser.password;
-
-      if (typeof expectedPass === 'string' && expectedPass.length > 0 && password !== expectedPass) {
-        setErrorMessage('Mật khẩu không chính xác. Vui lòng kiểm tra lại.');
-        setLoading(false);
-        return;
-      }
-
-      const finalUsername = managedUser.username || trimmedUsername;
-      const finalRole = managedUser.role || 'DOCTOR';
-      const token = `admin_session_${Date.now()}`;
-      completeAuthenticatedSession(token, finalRole, finalUsername, managedUser);
-      setLoading(false);
-      return;
-    }
-
-    // 4. Kiểm tra mật khẩu override nếu có
-    const overriddenPass =
-      getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
-
-    if (overriddenPass !== null) {
-      if (password !== overriddenPass) {
-        setErrorMessage(
-          'Mật khẩu không chính xác (tài khoản này đã được Admin cập nhật mật khẩu mới).'
-        );
-        setLoading(false);
-        return;
-      }
-
-      const finalUsername = trimmedUsername;
-      const finalRole = localStorage.getItem('user_role') || 'DOCTOR';
-      const token = `admin_reset_session_${Date.now()}`;
-      completeAuthenticatedSession(token, finalRole, finalUsername, null);
-      setLoading(false);
-      return;
-    }
-
+    // 3. Thử xác thực qua Backend trước để luôn lấy tài khoản & mật khẩu mới nhất trên server
     try {
-      const response = await fetch('https://cadiocare-2.onrender.com/api/auth/login', {
+      const response = await fetch(`${API_BASE_URL}/api/auth/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -342,56 +310,108 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
         body: JSON.stringify({ username: trimmedUsername, password }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
 
-      if (!response.ok) {
-        throw new Error(data.detail || 'Đăng nhập thất bại. Vui lòng kiểm tra lại thông tin.');
-      }
+      if (response.ok) {
+        const payload = data?.user || data?.data || data;
+        const effectiveUsername = payload.username || managedUser?.username || trimmedUsername;
 
-      const effectiveUsername = data.username || trimmedUsername;
-      if (
-        isUserPendingApproval(effectiveUsername) ||
-        isUserPendingApproval(trimmedUsername)
-      ) {
-        clearSessionStorage();
-        setErrorMessage(
-          'Tài khoản đang chờ Quản trị viên cấp quyền & kích hoạt trước khi đăng nhập.'
+        if (
+          isUserPendingApproval(effectiveUsername) ||
+          isUserPendingApproval(trimmedUsername)
+        ) {
+          clearSessionStorage();
+          setErrorMessage(
+            'Tài khoản đang chờ Quản trị viên cấp quyền & kích hoạt trước khi đăng nhập.'
+          );
+          setLoading(false);
+          return;
+        }
+
+        if (isUserLockedInAdmin(effectiveUsername) || isUserLockedInAdmin(trimmedUsername)) {
+          clearSessionStorage();
+          setErrorMessage(
+            'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
+          );
+          setLoading(false);
+          return;
+        }
+
+        const finalRole = payload.role || managedUser?.role || 'DOCTOR';
+        completeAuthenticatedSession(
+          data.access_token || payload.token || `backend_session_${Date.now()}`,
+          finalRole,
+          effectiveUsername,
+          managedUser,
+          {
+            fullName: payload.full_name || payload.fullName,
+            email: payload.email,
+            department: payload.department || payload.departmentOrCode,
+            staffCode: payload.staff_code || payload.staffCode,
+            patientCode: payload.patient_code || payload.patientCode,
+          }
         );
+        setLoading(false);
         return;
       }
 
-      if (isUserLockedInAdmin(effectiveUsername) || isUserLockedInAdmin(trimmedUsername)) {
-        clearSessionStorage();
-        setErrorMessage(
-          'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
+      // Nếu server trả lỗi xác thực (400/401/403/404), kiểm tra mật khẩu ghi đè cục bộ trước khi báo lỗi
+      const overriddenPass =
+        getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
+      if (overriddenPass !== null && password === overriddenPass) {
+        const finalUsername = managedUser?.username || trimmedUsername;
+        const finalRole = managedUser?.role || localStorage.getItem('user_role') || 'DOCTOR';
+        completeAuthenticatedSession(
+          `admin_reset_session_${Date.now()}`,
+          finalRole,
+          finalUsername,
+          managedUser
         );
+        setLoading(false);
         return;
       }
 
-      const finalRole = data.role || 'DOCTOR';
-      completeAuthenticatedSession(data.access_token, finalRole, effectiveUsername, managedUser, {
-        fullName: data.full_name || data.fullName,
-        email: data.email,
-        department: data.department,
-        staffCode: data.staff_code || data.staffCode,
-      });
+      throw new Error(data.detail || data.message || 'Đăng nhập thất bại. Vui lòng kiểm tra lại thông tin.');
     } catch (err: any) {
-      if (
-        isUserPendingApproval(trimmedUsername) ||
-        isUserPendingApproval(effectiveCheckName)
-      ) {
-        clearSessionStorage();
-        setErrorMessage(
-          'Tài khoản đang chờ Quản trị viên cấp quyền & kích hoạt trước khi đăng nhập.'
+      // Fallback khi mất kết nối tới server hoặc route chưa tồn tại
+      const overriddenPass =
+        getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
+
+      if (managedUser) {
+        const expectedPass = overriddenPass !== null ? overriddenPass : managedUser.password;
+        if (typeof expectedPass === 'string' && expectedPass.length > 0 && password !== expectedPass) {
+          setErrorMessage('Mật khẩu không chính xác. Vui lòng kiểm tra lại.');
+          setLoading(false);
+          return;
+        }
+        const finalUsername = managedUser.username || trimmedUsername;
+        const finalRole = managedUser.role || 'DOCTOR';
+        completeAuthenticatedSession(
+          `admin_session_${Date.now()}`,
+          finalRole,
+          finalUsername,
+          managedUser
         );
+        setLoading(false);
         return;
       }
 
-      if (isUserLockedInAdmin(trimmedUsername) || isUserLockedInAdmin(effectiveCheckName)) {
-        clearSessionStorage();
-        setErrorMessage(
-          'Tài khoản này đang bị khóa bởi Quản trị viên hệ thống. Vui lòng liên hệ Phòng IT.'
+      if (overriddenPass !== null) {
+        if (password !== overriddenPass) {
+          setErrorMessage(
+            'Mật khẩu không chính xác (tài khoản này đã được Admin cập nhật mật khẩu mới).'
+          );
+          setLoading(false);
+          return;
+        }
+        const finalRole = localStorage.getItem('user_role') || 'DOCTOR';
+        completeAuthenticatedSession(
+          `admin_reset_session_${Date.now()}`,
+          finalRole,
+          trimmedUsername,
+          null
         );
+        setLoading(false);
         return;
       }
 
@@ -402,16 +422,18 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
           department: 'Khoa Tim mạch',
           staffCode: 'BS-DEMO',
         });
+        setLoading(false);
         return;
       }
 
-      setErrorMessage(err.message || 'Không thể kết nối đến máy chủ Backend hoặc tài khoản chưa được duyệt.');
-    } finally {
+      setErrorMessage(
+        err.message || 'Không thể kết nối đến máy chủ Backend hoặc tài khoản chưa được duyệt.'
+      );
       setLoading(false);
     }
   };
 
-  const handleSubmitForgotPassword = (e: React.FormEvent) => {
+  const handleSubmitForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!forgotUsername.trim()) return;
 
@@ -445,6 +467,19 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
       emitStorageUpdated();
     } catch (err) {
       console.error('Lỗi gửi yêu cầu quên mật khẩu:', err);
+    }
+
+    for (const path of ['/api/auth/forgot-password', '/api/password-reset-requests']) {
+      try {
+        const res = await fetch(`${API_BASE_URL}${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(newReq),
+        });
+        if (res.ok) break;
+      } catch {
+        // Bỏ qua nếu backend chưa bật route này
+      }
     }
 
     setForgotSuccess(
