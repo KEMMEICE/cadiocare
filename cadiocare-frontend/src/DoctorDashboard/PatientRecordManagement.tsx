@@ -141,6 +141,60 @@ function normalizeBackendAppointment(raw: any): AppointmentItem {
   };
 }
 
+function normalizeBackendPatient(raw: any): PatientRecord {
+  const codeUpper = String(raw?.patientCode || raw?.patient_code || '')
+    .trim()
+    .toUpperCase();
+  const nyhaRaw = String(raw?.nyha || 'II').replace(/^NYHA\s*/i, '').trim();
+  const normalizedNyha: NYHALevel =
+    nyhaRaw === 'I' || nyhaRaw === 'II' || nyhaRaw === 'III' || nyhaRaw === 'IV'
+      ? nyhaRaw
+      : 'II';
+
+  const statusRaw = String(raw?.status || raw?.visitStatus || 'Chờ khám').trim();
+  const normalizedStatus: VisitStatus =
+    statusRaw === 'Đang khám' ||
+    statusRaw === 'Đã hoàn tất' ||
+    statusRaw === 'Cấp cứu'
+      ? statusRaw
+      : 'Chờ khám';
+
+  const hfRaw = String(raw?.hfType || raw?.hf_type || 'HFrEF').trim();
+  const normalizedHf: HeartFailureType =
+    hfRaw === 'HFmrEF' || hfRaw === 'HFpEF' ? hfRaw : 'HFrEF';
+
+  const lvefNum =
+    Number(raw?.lvefValue ?? raw?.lvef_value) ||
+    parseInt(String(raw?.lvef || '35').replace('%', ''), 10) ||
+    35;
+
+  return {
+    id: String(raw?.id ?? `p-${codeUpper}`),
+    patientCode: codeUpper,
+    fullName: String(raw?.fullName || raw?.full_name || codeUpper).trim(),
+    age: Number(raw?.age) || 60,
+    gender: raw?.gender === 'Nữ' ? 'Nữ' : 'Nam',
+    cccd: String(raw?.cccd || 'Đang cập nhật').trim(),
+    hfType: normalizedHf,
+    lvefValue: lvefNum,
+    nyha: normalizedNyha,
+    status: normalizedStatus,
+    doctorInCharge: String(
+      raw?.doctorInCharge ||
+        raw?.assignedDoctor ||
+        raw?.doctorUsername ||
+        raw?.doctor_username ||
+        getAssignedDoctorForPatient(codeUpper)
+    ).trim(),
+    doctorUsername: String(
+      raw?.doctorUsername || raw?.doctor_username || ''
+    ).trim() || undefined,
+    lastUpdated: String(raw?.updatedAt || raw?.updated_at || 'Vừa cập nhật').trim(),
+    appointmentTime: 'Chưa đặt lịch',
+    appointments: [],
+  };
+}
+
 // --- DỮ LIỆU MẪU (CHỈ DÙNG CHO BÁC SĨ MẶC ĐỊNH CŨ KHI CHƯA CÓ KHO LƯU TRỮ) ---
 const DEFAULT_SEED_PATIENTS: PatientRecord[] = [
   {
@@ -295,7 +349,26 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         apptsByCode.set(codeKey, existingList);
       };
 
-      // 1. Lấy lịch hẹn từ Backend PostgreSQL trước để đồng bộ giữa các máy
+      // 1. Lấy hồ sơ bệnh nhân từ Backend PostgreSQL
+      let backendPatients: PatientRecord[] = [];
+      try {
+        const patientsRes = await fetch(`${API_BASE_URL}/api/patients`);
+        if (patientsRes.ok) {
+          const pData = await patientsRes.json();
+          const rawPatients = Array.isArray(pData?.patients)
+            ? pData.patients
+            : Array.isArray(pData?.data)
+            ? pData.data
+            : [];
+          backendPatients = rawPatients
+            .map(normalizeBackendPatient)
+            .filter((item: PatientRecord) => Boolean(item.patientCode));
+        }
+      } catch (pErr) {
+        console.warn('Không thể tải hồ sơ bệnh nhân từ backend:', pErr);
+      }
+
+      // 2. Lấy lịch hẹn từ Backend PostgreSQL trước để đồng bộ giữa các máy
       try {
         const query =
           doctor.role !== 'ADMIN' && doctor.username
@@ -320,7 +393,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         console.warn('Không thể tải lịch hẹn từ backend, dùng dữ liệu local:', apiErr);
       }
 
-      // 2. Bổ sung thêm lịch hẹn có trong localStorage (nếu có)
+      // 3. Bổ sung thêm lịch hẹn có trong localStorage (nếu có)
       const sharedApptsRaw = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
       if (sharedApptsRaw) {
         const sharedAppts: AppointmentItem[] = JSON.parse(sharedApptsRaw);
@@ -335,15 +408,15 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       setPatients((prev) => {
         const baseMap = new Map<string, PatientRecord>();
 
-        // Chỉ nạp dữ liệu seed khi chưa có dữ liệu lưu trong STORAGE_KEYS.PATIENTS và prev trống
-        if (!hasStoredPatients && prev.length === 0) {
+        // Chỉ nạp dữ liệu seed khi chưa có dữ liệu lưu ở Backend, STORAGE_KEYS.PATIENTS và prev trống
+        if (backendPatients.length === 0 && !hasStoredPatients && prev.length === 0) {
           DEFAULT_SEED_PATIENTS.forEach((p) => {
             baseMap.set(p.patientCode.toUpperCase(), { ...p });
           });
         }
 
-        // Nạp các hồ sơ bệnh nhân đã lưu hoặc đang có trong state
-        [...storedPortalPatients, ...prev].forEach((p) => {
+        // Nạp hồ sơ từ Backend + localStorage + state hiện tại
+        [...backendPatients, ...storedPortalPatients, ...prev].forEach((p) => {
           const codeKey = String(p.patientCode || '').trim().toUpperCase();
           if (!codeKey) return;
           const assignedDoc = p.doctorInCharge || getAssignedDoctorForPatient(codeKey);
@@ -559,7 +632,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
     return matchDoctor && matchSearch && matchStatus && matchAppointment;
   });
 
-  const handleCreatePatient = (e: React.FormEvent) => {
+  const handleCreatePatient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newFullName || !newAge || !newCccd) {
       alert('Vui lòng điền đầy đủ thông tin bắt buộc!');
@@ -570,7 +643,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
     const generatedCode = `BN-2026-${Math.floor(1000 + Math.random() * 9000)}`;
     const assignedDoc = activeDoctor.fullName || activeDoctor.username || 'Bác sĩ điều trị';
 
-    const newRecord: PatientRecord = {
+    let newRecord: PatientRecord = {
       id: `p-${Date.now()}`,
       patientCode: generatedCode,
       fullName: newFullName,
@@ -587,6 +660,40 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       appointmentTime: '10:15 - Lịch hẹn mới',
       appointments: [],
     };
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/patients`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          patientCode: newRecord.patientCode,
+          fullName: newRecord.fullName,
+          age: newRecord.age,
+          gender: newRecord.gender,
+          cccd: newRecord.cccd,
+          hfType: newRecord.hfType,
+          lvefValue: newRecord.lvefValue,
+          nyha: newRecord.nyha,
+          status: newRecord.status,
+          doctorInCharge: newRecord.doctorInCharge,
+          doctorUsername: newRecord.doctorUsername,
+          updatedAt: newRecord.lastUpdated,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const saved = data?.patient || data?.data;
+        if (saved) {
+          newRecord = {
+            ...normalizeBackendPatient(saved),
+            appointmentTime: newRecord.appointmentTime,
+            appointments: [],
+          };
+        }
+      }
+    } catch (apiErr) {
+      console.warn('Không thể lưu hồ sơ bệnh nhân lên backend:', apiErr);
+    }
 
     const existingAll = getStoredPatients();
     const baseAll = existingAll.length > 0 ? existingAll : patients.map((item) => ({

@@ -14,7 +14,7 @@ from auth import (
     get_password_hash,
 )
 from database import engine, get_db
-from models import Appointment, Base, User
+from models import Appointment, Base, Patient, User
 
 # Khởi tạo tự động các bảng trong Database khi chạy app
 Base.metadata.create_all(bind=engine)
@@ -47,6 +47,14 @@ def ensure_user_columns() -> None:
         print(f"[DB MIGRATION WARNING] {exc}")
 
 
+def ensure_patient_table() -> None:
+    """Đảm bảo bảng patients luôn tồn tại nếu chưa được tạo."""
+    try:
+        Patient.__table__.create(bind=engine, checkfirst=True)
+    except Exception as exc:
+        print(f"[PATIENT TABLE WARNING] {exc}")
+
+
 def ensure_appointment_table() -> None:
     """Đảm bảo bảng appointments luôn tồn tại nếu chưa được tạo."""
     try:
@@ -56,12 +64,13 @@ def ensure_appointment_table() -> None:
 
 
 ensure_user_columns()
+ensure_patient_table()
 ensure_appointment_table()
 
 app = FastAPI(
     title="CADIOCARE Backend API",
     description="Hệ thống Quản lý & Giám sát Bệnh nhân Suy tim - Bệnh viện Hữu Nghị",
-    version="2.6.0",
+    version="2.7.0",
 )
 
 # Cấu hình CORS để cho phép Frontend (Vercel & Localhost) gọi API thành công tuyệt đối
@@ -95,6 +104,35 @@ def serialize_user(u: User) -> Dict[str, Any]:
         "status": status_val,
         "is_active": getattr(u, "is_active", True),
         "source": "LOCAL",
+    }
+
+
+def serialize_patient(p: Patient) -> Dict[str, Any]:
+    lvef_num = p.lvef_value if p.lvef_value is not None else 35
+    nyha_clean = str(p.nyha or "II").replace("NYHA", "").strip() or "II"
+    return {
+        "id": str(p.id),
+        "patientCode": p.patient_code,
+        "patient_code": p.patient_code,
+        "fullName": p.full_name,
+        "full_name": p.full_name,
+        "age": p.age if p.age is not None else 60,
+        "gender": p.gender or "Nam",
+        "cccd": p.cccd or "Đang cập nhật",
+        "hfType": p.hf_type or "HFrEF",
+        "hf_type": p.hf_type or "HFrEF",
+        "lvef": f"{lvef_num}%",
+        "lvefValue": lvef_num,
+        "lvef_value": lvef_num,
+        "nyha": nyha_clean,
+        "visitStatus": p.status or "Chờ khám",
+        "status": p.status or "Chờ khám",
+        "doctorInCharge": p.doctor_in_charge or p.doctor_username or "Bác sĩ điều trị",
+        "assignedDoctor": p.doctor_in_charge or p.doctor_username or "Bác sĩ điều trị",
+        "doctorUsername": p.doctor_username,
+        "doctor_username": p.doctor_username,
+        "updatedAt": p.updated_at or "Vừa cập nhật",
+        "updated_at": p.updated_at or "Vừa cập nhật",
     }
 
 
@@ -410,6 +448,136 @@ def update_user_status(
         "status": "success",
         "message": f"Đã cập nhật trạng thái tài khoản {target_user.username}.",
         "user": serialize_user(target_user),
+    }
+
+
+# ============================================================================
+# PATIENT RECORD SYNC APIs (Đồng bộ hồ sơ bệnh nhân giữa các máy)
+# ============================================================================
+
+class PatientCreatePayload(BaseModel):
+    patientCode: Optional[str] = None
+    patient_code: Optional[str] = None
+    fullName: Optional[str] = None
+    full_name: Optional[str] = None
+    age: Optional[int] = 60
+    gender: Optional[str] = "Nam"
+    cccd: Optional[str] = None
+    hfType: Optional[str] = "HFrEF"
+    hf_type: Optional[str] = None
+    lvefValue: Optional[int] = None
+    lvef_value: Optional[int] = None
+    lvef: Optional[str] = None
+    nyha: Optional[str] = "II"
+    status: Optional[str] = None
+    visitStatus: Optional[str] = None
+    doctorInCharge: Optional[str] = None
+    assignedDoctor: Optional[str] = None
+    doctorUsername: Optional[str] = None
+    doctor_username: Optional[str] = None
+    updatedAt: Optional[str] = None
+
+
+@app.get("/api/patients", summary="Lấy danh sách hồ sơ bệnh nhân từ database")
+def list_patients(
+    doctor_username: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    query = db.query(Patient)
+    if doctor_username and doctor_username.strip():
+        doc_clean = doctor_username.strip().lower()
+        query = query.filter(
+            or_(
+                func.lower(Patient.doctor_username) == doc_clean,
+                func.lower(Patient.doctor_in_charge) == doc_clean,
+            )
+        )
+    items = query.order_by(Patient.id.desc()).all()
+    serialized = [serialize_patient(p) for p in items]
+    return {"status": "success", "patients": serialized, "data": serialized}
+
+
+@app.post(
+    "/api/patients",
+    status_code=status.HTTP_201_CREATED,
+    summary="Tạo hoặc cập nhật hồ sơ bệnh nhân trên database",
+)
+def create_or_update_patient(payload: PatientCreatePayload, db: Session = Depends(get_db)):
+    clean_code = (payload.patientCode or payload.patient_code or "").strip().upper()
+    clean_name = (payload.fullName or payload.full_name or "").strip()
+    if not clean_code or not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Thiếu mã bệnh nhân hoặc họ tên bệnh nhân.",
+        )
+
+    lvef_parsed = payload.lvefValue if payload.lvefValue is not None else payload.lvef_value
+    if lvef_parsed is None and payload.lvef:
+        digits = "".join(ch for ch in str(payload.lvef) if ch.isdigit())
+        lvef_parsed = int(digits) if digits else 35
+    if lvef_parsed is None:
+        lvef_parsed = 35
+
+    nyha_clean = str(payload.nyha or "II").replace("NYHA", "").strip() or "II"
+    status_clean = (payload.status or payload.visitStatus or "Chờ khám").strip()
+    doc_user = (
+        payload.doctorUsername or payload.doctor_username or ""
+    ).strip() or None
+    doc_name = (
+        payload.doctorInCharge or payload.assignedDoctor or doc_user or "Bác sĩ điều trị"
+    ).strip()
+    updated_label = (payload.updatedAt or "Vừa tạo").strip()
+
+    existing = (
+        db.query(Patient)
+        .filter(func.upper(Patient.patient_code) == clean_code)
+        .first()
+    )
+
+    if existing:
+        existing.full_name = clean_name
+        if payload.age is not None:
+            existing.age = int(payload.age)
+        if payload.gender:
+            existing.gender = payload.gender.strip()
+        if payload.cccd:
+            existing.cccd = payload.cccd.strip()
+        existing.hf_type = (payload.hfType or payload.hf_type or existing.hf_type or "HFrEF").strip()
+        existing.lvef_value = int(lvef_parsed)
+        existing.nyha = nyha_clean
+        existing.status = status_clean
+        existing.doctor_in_charge = doc_name
+        if doc_user:
+            existing.doctor_username = doc_user
+        existing.updated_at = updated_label
+        db.commit()
+        db.refresh(existing)
+        target = existing
+    else:
+        target = Patient(
+            patient_code=clean_code,
+            full_name=clean_name,
+            age=int(payload.age) if payload.age is not None else 60,
+            gender=(payload.gender or "Nam").strip(),
+            cccd=(payload.cccd or "Đang cập nhật").strip(),
+            hf_type=(payload.hfType or payload.hf_type or "HFrEF").strip(),
+            lvef_value=int(lvef_parsed),
+            nyha=nyha_clean,
+            status=status_clean,
+            doctor_in_charge=doc_name,
+            doctor_username=doc_user,
+            updated_at=updated_label,
+        )
+        db.add(target)
+        db.commit()
+        db.refresh(target)
+
+    serialized = serialize_patient(target)
+    return {
+        "status": "success",
+        "message": f"Đã lưu hồ sơ bệnh nhân {target.patient_code}.",
+        "patient": serialized,
+        "data": serialized,
     }
 
 

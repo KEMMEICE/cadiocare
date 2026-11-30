@@ -20,6 +20,25 @@ class User(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class Patient(Base):
+    __tablename__ = "patients"
+
+    id = Column(Integer, primary_key=True, index=True)
+    patient_code = Column(String(50), unique=True, index=True, nullable=False)
+    full_name = Column(String(120), nullable=False)
+    age = Column(Integer, default=60)
+    gender = Column(String(20), default="Nam")
+    cccd = Column(String(50), nullable=True)
+    hf_type = Column(String(20), default="HFrEF")       # HFrEF, HFmrEF, HFpEF
+    lvef_value = Column(Integer, default=35)
+    nyha = Column(String(20), default="II")             # I, II, III, IV
+    status = Column(String(30), default="Chờ khám")     # Chờ khám, Đang khám, Đã hoàn tất
+    doctor_in_charge = Column(String(120), nullable=True)
+    doctor_username = Column(String(50), index=True, nullable=True)
+    updated_at = Column(String(50), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class Appointment(Base):
     __tablename__ = "appointments"
 
