@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr, Field, condecimal, conint
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
@@ -14,7 +14,7 @@ from auth import (
     get_password_hash,
 )
 from database import engine, get_db
-from models import Base, User
+from models import Appointment, Base, User
 
 # Khởi tạo tự động các bảng trong Database khi chạy app
 Base.metadata.create_all(bind=engine)
@@ -47,12 +47,21 @@ def ensure_user_columns() -> None:
         print(f"[DB MIGRATION WARNING] {exc}")
 
 
+def ensure_appointment_table() -> None:
+    """Đảm bảo bảng appointments luôn tồn tại nếu chưa được tạo."""
+    try:
+        Appointment.__table__.create(bind=engine, checkfirst=True)
+    except Exception as exc:
+        print(f"[APPOINTMENT TABLE WARNING] {exc}")
+
+
 ensure_user_columns()
+ensure_appointment_table()
 
 app = FastAPI(
     title="CADIOCARE Backend API",
     description="Hệ thống Quản lý & Giám sát Bệnh nhân Suy tim - Bệnh viện Hữu Nghị",
-    version="2.5.0",
+    version="2.6.0",
 )
 
 # Cấu hình CORS để cho phép Frontend (Vercel & Localhost) gọi API thành công tuyệt đối
@@ -86,6 +95,25 @@ def serialize_user(u: User) -> Dict[str, Any]:
         "status": status_val,
         "is_active": getattr(u, "is_active", True),
         "source": "LOCAL",
+    }
+
+
+def serialize_appointment(a: Appointment) -> Dict[str, Any]:
+    return {
+        "id": a.id,
+        "patient_code": a.patient_code,
+        "patientCode": a.patient_code,
+        "patient_name": a.patient_name,
+        "patientName": a.patient_name,
+        "doctor_username": a.doctor_username,
+        "doctorUsername": a.doctor_username,
+        "appointment_date": a.appointment_date,
+        "appointmentDate": a.appointment_date,
+        "time_slot": a.time_slot,
+        "timeSlot": a.time_slot,
+        "reason": a.reason,
+        "status": a.status or "Chờ xác nhận",
+        "created_at": a.created_at.isoformat() if a.created_at else None,
     }
 
 
@@ -386,16 +414,127 @@ def update_user_status(
 
 
 # ============================================================================
+# APPOINTMENT SYNC APIs (Đồng bộ lịch hẹn giữa các máy & tài khoản)
+# ============================================================================
+
+class AppointmentCreatePayload(BaseModel):
+    patient_code: Optional[str] = None
+    patientCode: Optional[str] = None
+    patient_name: Optional[str] = None
+    patientName: Optional[str] = None
+    doctor_username: Optional[str] = None
+    doctorUsername: Optional[str] = None
+    assignedDoctor: Optional[str] = None
+    appointment_date: Optional[str] = None
+    appointmentDate: Optional[str] = None
+    time_slot: Optional[str] = None
+    timeSlot: Optional[str] = None
+    reason: Optional[str] = None
+    status: Optional[str] = None
+
+
+@app.get("/api/appointments", summary="Lấy danh sách lịch hẹn từ database")
+def list_appointments(
+    doctor_username: Optional[str] = None,
+    patient_code: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    query = db.query(Appointment)
+    if doctor_username and doctor_username.strip():
+        query = query.filter(
+            func.lower(Appointment.doctor_username) == doctor_username.strip().lower()
+        )
+    if patient_code and patient_code.strip():
+        query = query.filter(
+            func.upper(Appointment.patient_code) == patient_code.strip().upper()
+        )
+    items = query.order_by(Appointment.id.desc()).all()
+    serialized = [serialize_appointment(item) for item in items]
+    return {"status": "success", "appointments": serialized, "data": serialized}
+
+
+@app.post(
+    "/api/appointments",
+    status_code=status.HTTP_201_CREATED,
+    summary="Tạo lịch hẹn mới và lưu vào database",
+)
+def create_appointment(payload: AppointmentCreatePayload, db: Session = Depends(get_db)):
+    clean_patient_code = (payload.patient_code or payload.patientCode or "").strip().upper()
+    clean_doctor = (
+        payload.doctor_username
+        or payload.doctorUsername
+        or payload.assignedDoctor
+        or "minhquantran06"
+    ).strip()
+    clean_date = (payload.appointment_date or payload.appointmentDate or "").strip()
+    clean_slot = (payload.time_slot or payload.timeSlot or "").strip()
+
+    if not clean_patient_code or not clean_date or not clean_slot:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Thiếu mã bệnh nhân, ngày hẹn hoặc khung giờ hẹn.",
+        )
+
+    new_appt = Appointment(
+        patient_code=clean_patient_code,
+        patient_name=(payload.patient_name or payload.patientName or "").strip() or None,
+        doctor_username=clean_doctor,
+        appointment_date=clean_date,
+        time_slot=clean_slot,
+        reason=(payload.reason or "").strip() or "Tái khám đánh giá triệu chứng & đơn thuốc",
+        status=(payload.status or "Chờ xác nhận").strip(),
+    )
+    db.add(new_appt)
+    db.commit()
+    db.refresh(new_appt)
+
+    return {
+        "status": "success",
+        "message": "Đã lưu lịch hẹn lên hệ thống.",
+        "appointment": serialize_appointment(new_appt),
+        "data": serialize_appointment(new_appt),
+    }
+
+
+@app.patch(
+    "/api/appointments/{appointment_id}/confirm",
+    summary="Bác sĩ xác nhận lịch hẹn trên database",
+)
+@app.put(
+    "/api/appointments/{appointment_id}/confirm",
+    summary="Bác sĩ xác nhận lịch hẹn trên database",
+)
+def confirm_appointment(appointment_id: int, db: Session = Depends(get_db)):
+    appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
+    if not appt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy lịch hẹn.",
+        )
+
+    appt.status = "Đã xác nhận"
+    db.commit()
+    db.refresh(appt)
+
+    return {
+        "status": "success",
+        "message": "Đã xác nhận lịch hẹn.",
+        "appointment": serialize_appointment(appt),
+        "data": serialize_appointment(appt),
+    }
+
+
+# ============================================================================
 # 1. SCHEMAS (Pydantic Models cho Validation)
 # ============================================================================
 
 class VitalSignCreate(BaseModel):
     patient_id: str = Field(..., description="Mã định danh bệnh nhân (VD: BN-2026-115)")
-    weight_kg: condecimal(gt=20, lt=300) = Field(..., description="Cân nặng (kg), ràng buộc từ 20 đến 300")
-    systolic_bp: conint(ge=50, le=250) = Field(..., description="Huyết áp tâm thu (mmHg)")
-    diastolic_bp: conint(ge=30, le=150) = Field(..., description="Huyết áp tâm trương (mmHg)")
-    heart_rate: conint(ge=30, le=220) = Field(..., description="Nhịp tim (bpm)")
-    edema_level: conint(ge=1, le=5) = Field(..., description="Thang điểm phù từ 1 đến 5")
+    weight_kg: Annotated[float, Field(gt=20, lt=300, description="Cân nặng (kg), ràng buộc từ 20 đến 300")]
+    systolic_bp: Annotated[int, Field(ge=50, le=250, description="Huyết áp tâm thu (mmHg)")]
+    diastolic_bp: Annotated[int, Field(ge=30, le=150, description="Huyết áp tâm trương (mmHg)")]
+    heart_rate: Annotated[int, Field(ge=30, le=220, description="Nhịp tim (bpm)")]
+    edema_level: Annotated[int, Field(ge=1, le=5, description="Thang điểm phù từ 1 đến 5")]
     notes: Optional[str] = None
 
 

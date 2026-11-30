@@ -21,6 +21,8 @@ import {
   STORAGE_KEYS,
 } from '../utils/cadiocareStorage';
 
+const API_BASE_URL = 'https://cadiocare-2.onrender.com';
+
 // --- ĐỊNH NGHĨA KIỂU DỮ LIỆU ---
 export type HeartFailureType = 'HFrEF' | 'HFmrEF' | 'HFpEF';
 export type NYHALevel = 'I' | 'II' | 'III' | 'IV';
@@ -107,6 +109,36 @@ function isPatientAssignedToDoctor(
   if (docName && pDocUser && pDocUser === docName) return true;
 
   return false;
+}
+
+function normalizeBackendAppointment(raw: any): AppointmentItem {
+  const rawStatus = String(raw?.status || 'Chờ xác nhận').trim();
+  const normalizedStatus: AppointmentItem['status'] =
+    rawStatus === 'Đã xác nhận' || rawStatus === 'Đã hủy'
+      ? rawStatus
+      : 'Chờ xác nhận';
+
+  return {
+    id: String(raw?.id ?? `apt-${Date.now()}`),
+    patientCode: String(raw?.patientCode || raw?.patient_code || '')
+      .trim()
+      .toUpperCase(),
+    patientName: String(raw?.patientName || raw?.patient_name || '').trim(),
+    doctorName: String(
+      raw?.doctorName ||
+        raw?.doctor_name ||
+        raw?.doctorUsername ||
+        raw?.doctor_username ||
+        raw?.assignedDoctor ||
+        'Bác sĩ điều trị'
+    ).trim(),
+    date: String(raw?.appointmentDate || raw?.appointment_date || raw?.date || '').trim(),
+    timeSlot: String(raw?.timeSlot || raw?.time_slot || '').trim(),
+    reason: String(
+      raw?.reason || 'Tái khám đánh giá triệu chứng & đơn thuốc'
+    ).trim(),
+    status: normalizedStatus,
+  };
 }
 
 // --- DỮ LIỆU MẪU (CHỈ DÙNG CHO BÁC SĨ MẶC ĐỊNH CŨ KHI CHƯA CÓ KHO LƯU TRỮ) ---
@@ -227,7 +259,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
   const [newLvef, setNewLvef] = useState('');
   const [newNyha, setNewNyha] = useState<NYHALevel>('II');
 
-  const syncSharedPatientData = useCallback(() => {
+  const syncSharedPatientData = useCallback(async () => {
     try {
       const doctor = getCurrentDoctorContext();
       setCurrentDoctor(doctor);
@@ -247,17 +279,53 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       }
 
       const apptsByCode = new Map<string, AppointmentItem[]>();
+      const seenApptKeys = new Map<string, Set<string>>();
+
+      const addAppointmentToMap = (apt: AppointmentItem) => {
+        const codeKey = String(apt.patientCode || '').trim().toUpperCase();
+        if (!codeKey) return;
+        const dedupKey = `${codeKey}|${apt.date}|${apt.timeSlot}|${apt.reason}`;
+        const existingSet = seenApptKeys.get(codeKey) || new Set<string>();
+        if (existingSet.has(dedupKey)) return;
+        existingSet.add(dedupKey);
+        seenApptKeys.set(codeKey, existingSet);
+
+        const existingList = apptsByCode.get(codeKey) || [];
+        existingList.push(apt);
+        apptsByCode.set(codeKey, existingList);
+      };
+
+      // 1. Lấy lịch hẹn từ Backend PostgreSQL trước để đồng bộ giữa các máy
+      try {
+        const query =
+          doctor.role !== 'ADMIN' && doctor.username
+            ? `?doctor_username=${encodeURIComponent(doctor.username)}`
+            : '';
+        const res = await fetch(`${API_BASE_URL}/api/appointments${query}`);
+        if (res.ok) {
+          const data = await res.json();
+          const backendList = Array.isArray(data?.appointments)
+            ? data.appointments
+            : Array.isArray(data?.data)
+            ? data.data
+            : [];
+          const normalizedBackendAppts = backendList.map(normalizeBackendAppointment);
+          normalizedBackendAppts.forEach(addAppointmentToMap);
+          localStorage.setItem(
+            STORAGE_KEYS.APPOINTMENTS,
+            JSON.stringify(normalizedBackendAppts)
+          );
+        }
+      } catch (apiErr) {
+        console.warn('Không thể tải lịch hẹn từ backend, dùng dữ liệu local:', apiErr);
+      }
+
+      // 2. Bổ sung thêm lịch hẹn có trong localStorage (nếu có)
       const sharedApptsRaw = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
       if (sharedApptsRaw) {
         const sharedAppts: AppointmentItem[] = JSON.parse(sharedApptsRaw);
         if (Array.isArray(sharedAppts)) {
-          sharedAppts.forEach((apt) => {
-            const codeKey = String(apt.patientCode || '').trim().toUpperCase();
-            if (!codeKey) return;
-            const existingList = apptsByCode.get(codeKey) || [];
-            existingList.push(apt);
-            apptsByCode.set(codeKey, existingList);
-          });
+          sharedAppts.forEach((apt) => addAppointmentToMap(normalizeBackendAppointment(apt)));
         }
       }
 
@@ -296,6 +364,33 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
               doctorUsername: p.doctorUsername || existing.doctorUsername,
               latestVitals: p.latestVitals || existing.latestVitals,
               lastUpdated: p.lastUpdated || existing.lastUpdated,
+            });
+          }
+        });
+
+        // Tự động thêm các bệnh nhân có lịch hẹn từ Backend nếu chưa có trong danh sách hiện tại
+        apptsByCode.forEach((apptList, codeKey) => {
+          if (!baseMap.has(codeKey)) {
+            const firstAppt = apptList[0];
+            baseMap.set(codeKey, {
+              id: `p-apt-${codeKey}`,
+              patientCode: codeKey,
+              fullName: firstAppt?.patientName || `Bệnh nhân ${codeKey}`,
+              age: 60,
+              gender: 'Nam',
+              cccd: 'Đang cập nhật',
+              hfType: 'HFrEF',
+              lvefValue: 35,
+              nyha: 'II',
+              status: 'Chờ khám',
+              doctorInCharge:
+                doctor.fullName ||
+                firstAppt?.doctorName ||
+                getAssignedDoctorForPatient(codeKey),
+              doctorUsername: doctor.username,
+              lastUpdated: 'Vừa đồng bộ lịch hẹn',
+              appointmentTime: 'Chưa đặt lịch',
+              appointments: apptList,
             });
           }
         });
@@ -366,21 +461,44 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
     };
   }, [syncSharedPatientData]);
 
-  const handleConfirmSingleAppointment = (patientCode: string, appointmentId: string) => {
+  const handleConfirmSingleAppointment = async (
+    patientCode: string,
+    appointmentId: string
+  ) => {
     try {
       const rawAppts = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
-      if (!rawAppts) return;
-
-      const apptList: AppointmentItem[] = JSON.parse(rawAppts);
+      const apptList: AppointmentItem[] = rawAppts ? JSON.parse(rawAppts) : [];
       let confirmedAppt: AppointmentItem | undefined;
 
       const updatedAppts = apptList.map((apt) => {
-        if (apt.id === appointmentId && apt.patientCode === patientCode) {
+        if (String(apt.id) === String(appointmentId) && apt.patientCode === patientCode) {
           confirmedAppt = { ...apt, status: 'Đã xác nhận' };
           return confirmedAppt;
         }
         return apt;
       });
+
+      // Gọi Backend cập nhật trạng thái xác nhận lịch hẹn trên PostgreSQL
+      if (/^\d+$/.test(String(appointmentId).trim())) {
+        try {
+          const res = await fetch(
+            `${API_BASE_URL}/api/appointments/${encodeURIComponent(String(appointmentId).trim())}/confirm`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+            }
+          );
+          if (res.ok) {
+            const data = await res.json();
+            const serverAppt = data?.appointment || data?.data;
+            if (serverAppt) {
+              confirmedAppt = normalizeBackendAppointment(serverAppt);
+            }
+          }
+        } catch (apiErr) {
+          console.warn('Không thể gọi API xác nhận lịch hẹn:', apiErr);
+        }
+      }
 
       if (!confirmedAppt) return;
 
