@@ -186,9 +186,8 @@ function normalizeBackendPatient(raw: any): PatientRecord {
         raw?.doctor_username ||
         getAssignedDoctorForPatient(codeUpper)
     ).trim(),
-    doctorUsername: String(
-      raw?.doctorUsername || raw?.doctor_username || ''
-    ).trim() || undefined,
+    doctorUsername:
+      String(raw?.doctorUsername || raw?.doctor_username || '').trim() || undefined,
     lastUpdated: String(raw?.updatedAt || raw?.updated_at || 'Vừa cập nhật').trim(),
     appointmentTime: 'Chưa đặt lịch',
     appointments: [],
@@ -369,6 +368,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       }
 
       // 2. Lấy lịch hẹn từ Backend PostgreSQL trước để đồng bộ giữa các máy
+      let loadedBackendAppts = false;
       try {
         const query =
           doctor.role !== 'ADMIN' && doctor.username
@@ -388,17 +388,20 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
             STORAGE_KEYS.APPOINTMENTS,
             JSON.stringify(normalizedBackendAppts)
           );
+          loadedBackendAppts = true;
         }
       } catch (apiErr) {
         console.warn('Không thể tải lịch hẹn từ backend, dùng dữ liệu local:', apiErr);
       }
 
-      // 3. Bổ sung thêm lịch hẹn có trong localStorage (nếu có)
+      // 3. Bổ sung thêm lịch hẹn có trong localStorage (nếu chưa tải thành công từ backend)
       const sharedApptsRaw = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
-      if (sharedApptsRaw) {
+      if (!loadedBackendAppts && sharedApptsRaw) {
         const sharedAppts: AppointmentItem[] = JSON.parse(sharedApptsRaw);
         if (Array.isArray(sharedAppts)) {
-          sharedAppts.forEach((apt) => addAppointmentToMap(normalizeBackendAppointment(apt)));
+          sharedAppts.forEach((apt) =>
+            addAppointmentToMap(normalizeBackendAppointment(apt))
+          );
         }
       }
 
@@ -408,14 +411,12 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       setPatients((prev) => {
         const baseMap = new Map<string, PatientRecord>();
 
-        // Chỉ nạp dữ liệu seed khi chưa có dữ liệu lưu ở Backend, STORAGE_KEYS.PATIENTS và prev trống
         if (backendPatients.length === 0 && !hasStoredPatients && prev.length === 0) {
           DEFAULT_SEED_PATIENTS.forEach((p) => {
             baseMap.set(p.patientCode.toUpperCase(), { ...p });
           });
         }
 
-        // Nạp hồ sơ từ Backend + localStorage + state hiện tại
         [...backendPatients, ...storedPortalPatients, ...prev].forEach((p) => {
           const codeKey = String(p.patientCode || '').trim().toUpperCase();
           if (!codeKey) return;
@@ -441,7 +442,6 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
           }
         });
 
-        // Tự động thêm các bệnh nhân có lịch hẹn từ Backend nếu chưa có trong danh sách hiện tại
         apptsByCode.forEach((apptList, codeKey) => {
           if (!baseMap.has(codeKey)) {
             const firstAppt = apptList[0];
@@ -468,7 +468,6 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
           }
         });
 
-        // Hợp nhất chỉ số sinh hiệu mới nhất và lịch hẹn của từng bệnh nhân hiện có
         return Array.from(baseMap.values()).map((p) => {
           const codeKey = p.patientCode.toUpperCase();
           const matchedVital = latestVitalsByCode.get(codeKey);
@@ -500,11 +499,13 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
 
           if (matchedAppts && matchedAppts.length > 0) {
             const latestAppt = matchedAppts[0];
-            const pendingCount = matchedAppts.filter((a) => a.status === 'Chờ xác nhận').length;
+            const pendingCount = matchedAppts.filter(
+              (a) => a.status === 'Chờ xác nhận'
+            ).length;
             nextAppointmentTime = `${latestAppt.date} • ${latestAppt.timeSlot} (${latestAppt.status})${
               pendingCount > 0 ? ` • ${pendingCount} chờ xác nhận` : ''
             }`;
-          } else if (sharedApptsRaw) {
+          } else if (loadedBackendAppts || sharedApptsRaw) {
             nextAppointmentTime = 'Chưa đặt lịch';
           }
 
@@ -539,23 +540,21 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
     appointmentId: string
   ) => {
     try {
+      const codeUpper = String(patientCode || '').trim().toUpperCase();
       const rawAppts = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
       const apptList: AppointmentItem[] = rawAppts ? JSON.parse(rawAppts) : [];
-      let confirmedAppt: AppointmentItem | undefined;
+      let confirmedAppt: AppointmentItem | undefined = apptList.find(
+        (apt) =>
+          String(apt.id) === String(appointmentId) &&
+          String(apt.patientCode || '').trim().toUpperCase() === codeUpper
+      );
 
-      const updatedAppts = apptList.map((apt) => {
-        if (String(apt.id) === String(appointmentId) && apt.patientCode === patientCode) {
-          confirmedAppt = { ...apt, status: 'Đã xác nhận' };
-          return confirmedAppt;
-        }
-        return apt;
-      });
-
-      // Gọi Backend cập nhật trạng thái xác nhận lịch hẹn trên PostgreSQL
       if (/^\d+$/.test(String(appointmentId).trim())) {
         try {
           const res = await fetch(
-            `${API_BASE_URL}/api/appointments/${encodeURIComponent(String(appointmentId).trim())}/confirm`,
+            `${API_BASE_URL}/api/appointments/${encodeURIComponent(
+              String(appointmentId).trim()
+            )}/confirm`,
             {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
@@ -574,11 +573,22 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       }
 
       if (!confirmedAppt) return;
+      const finalizedAppt: AppointmentItem = {
+        ...confirmedAppt,
+        status: 'Đã xác nhận',
+      };
+
+      const updatedAppts = apptList.map((apt) =>
+        String(apt.id) === String(appointmentId) &&
+        String(apt.patientCode || '').trim().toUpperCase() === codeUpper
+          ? finalizedAppt
+          : apt
+      );
 
       const doctorLabel =
         currentDoctor.fullName ||
-        confirmedAppt.doctorName ||
-        getAssignedDoctorForPatient(patientCode);
+        finalizedAppt.doctorName ||
+        getAssignedDoctorForPatient(codeUpper);
 
       localStorage.setItem(STORAGE_KEYS.APPOINTMENTS, JSON.stringify(updatedAppts));
 
@@ -587,18 +597,19 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         role: 'DOCTOR',
         bpcCode: '1.2 / 5.1',
         action: 'Xác nhận lịch khám của bệnh nhân',
-        detail: `${confirmedAppt.patientCode} • Ngày ${confirmedAppt.date} (${confirmedAppt.timeSlot})`,
+        detail: `${finalizedAppt.patientCode} • Ngày ${finalizedAppt.date} (${finalizedAppt.timeSlot})`,
       });
 
       pushDoctorNotificationToPatient({
-        patientCode: confirmedAppt.patientCode,
+        patientCode: finalizedAppt.patientCode,
         category: 'NHẮC LỊCH',
-        title: `${doctorLabel} đã xác nhận lịch khám ${confirmedAppt.date} (${confirmedAppt.timeSlot})`,
-        detail: `Lý do: ${confirmedAppt.reason}. Vui lòng đến đúng giờ khám.`,
+        title: `${doctorLabel} đã xác nhận lịch khám ${finalizedAppt.date} (${finalizedAppt.timeSlot})`,
+        detail: `Lý do: ${finalizedAppt.reason}. Vui lòng đến đúng giờ khám.`,
         doctorName: doctorLabel,
       });
 
       notifyStorageUpdated();
+      await syncSharedPatientData();
     } catch (err) {
       console.error('Lỗi xác nhận lịch hẹn:', err);
     }
@@ -641,7 +652,8 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
 
     const activeDoctor = getCurrentDoctorContext();
     const generatedCode = `BN-2026-${Math.floor(1000 + Math.random() * 9000)}`;
-    const assignedDoc = activeDoctor.fullName || activeDoctor.username || 'Bác sĩ điều trị';
+    const assignedDoc =
+      activeDoctor.fullName || activeDoctor.username || 'Bác sĩ điều trị';
 
     let newRecord: PatientRecord = {
       id: `p-${Date.now()}`,
@@ -657,7 +669,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
       doctorInCharge: assignedDoc,
       doctorUsername: activeDoctor.username,
       lastUpdated: 'Vừa tạo',
-      appointmentTime: '10:15 - Lịch hẹn mới',
+      appointmentTime: 'Chưa đặt lịch',
       appointments: [],
     };
 
@@ -696,25 +708,30 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
     }
 
     const existingAll = getStoredPatients();
-    const baseAll = existingAll.length > 0 ? existingAll : patients.map((item) => ({
-      id: item.id,
-      patientCode: item.patientCode,
-      fullName: item.fullName,
-      age: item.age,
-      gender: item.gender,
-      cccd: item.cccd,
-      hfType: item.hfType,
-      lvef: `${item.lvefValue}%`,
-      nyha: `NYHA ${item.nyha}`,
-      visitStatus: (item.status === 'Cấp cứu' ? 'Chờ khám' : item.status) as
-        | 'Chờ khám'
-        | 'Đang khám'
-        | 'Đã hoàn tất',
-      assignedDoctor: item.doctorInCharge,
-      updatedAt: item.lastUpdated,
-    }));
+    const baseAll =
+      existingAll.length > 0
+        ? existingAll
+        : patients.map((item) => ({
+            id: item.id,
+            patientCode: item.patientCode,
+            fullName: item.fullName,
+            age: item.age,
+            gender: item.gender,
+            cccd: item.cccd,
+            hfType: item.hfType,
+            lvef: `${item.lvefValue}%`,
+            nyha: `NYHA ${item.nyha}`,
+            visitStatus: (item.status === 'Cấp cứu' ? 'Chờ khám' : item.status) as
+              | 'Chờ khám'
+              | 'Đang khám'
+              | 'Đã hoàn tất',
+            assignedDoctor: item.doctorInCharge,
+            updatedAt: item.lastUpdated,
+          }));
 
-    const nextAllStored: Array<HeartFailurePatientRecord & { assignedDoctorUsername?: string }> = [
+    const nextAllStored: Array<
+      HeartFailurePatientRecord & { assignedDoctorUsername?: string }
+    > = [
       {
         id: newRecord.id,
         patientCode: newRecord.patientCode,
@@ -963,7 +980,9 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                               {apt.status === 'Chờ xác nhận' && (
                                 <button
                                   type="button"
-                                  onClick={() => handleConfirmSingleAppointment(patient.patientCode, apt.id)}
+                                  onClick={() =>
+                                    handleConfirmSingleAppointment(patient.patientCode, apt.id)
+                                  }
                                   className="rounded-md bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700 transition-colors cursor-pointer"
                                 >
                                   ✓ Xác nhận lịch này

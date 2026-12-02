@@ -10,6 +10,8 @@ import {
   pushVitalAndAlertToStorage,
 } from '../utils/cadiocareStorage';
 
+const API_BASE_URL = 'https://cadiocare-2.onrender.com';
+
 interface Tab51Props {
   username: string;
   patientCode: string;
@@ -31,8 +33,18 @@ export default function Tab51ScheduleVitals({
   onFeedback,
   onNewAlertNotification,
 }: Tab51Props) {
-  const activePatientCode = (patientCode || localStorage.getItem('patient_code') || '').trim();
-  const activePatientName = (username || localStorage.getItem('username') || 'Bệnh nhân').trim();
+  const activePatientCode = (
+    patientCode ||
+    localStorage.getItem('patient_code') ||
+    ''
+  )
+    .trim()
+    .toUpperCase();
+  const activePatientName = (
+    username ||
+    localStorage.getItem('username') ||
+    'Bệnh nhân'
+  ).trim();
 
   const [assignedDoctor, setAssignedDoctor] = useState<string>(() =>
     getAssignedDoctorForPatient(activePatientCode)
@@ -44,17 +56,22 @@ export default function Tab51ScheduleVitals({
 
   const [apptDate, setApptDate] = useState('2026-12-12');
   const [apptSlot, setApptSlot] = useState('09:00 - 09:30');
-  const [apptReason, setApptReason] = useState('Tái khám đánh giá triệu chứng & đơn thuốc');
+  const [apptReason, setApptReason] = useState(
+    'Tái khám đánh giá triệu chứng & đơn thuốc'
+  );
+  const [isBooking, setIsBooking] = useState(false);
 
   const [weightKg, setWeightKg] = useState('67.2');
   const [systolicBp, setSystolicBp] = useState('130');
   const [diastolicBp, setDiastolicBp] = useState('80');
   const [heartRate, setHeartRate] = useState('82');
   const [edemaLevel, setEdemaLevel] = useState(2);
-  const [selectedSymptoms, setSelectedSymptoms] = useState<string[]>(['Khó thở khi gắng sức']);
+  const [selectedSymptoms, setSelectedSymptoms] = useState<string[]>([
+    'Khó thở khi gắng sức',
+  ]);
 
-  const [vitalsHistory, setVitalsHistory] = useState<PatientVitalSubmission[]>(() =>
-    getVitalsForPatient(activePatientCode)
+  const [vitalsHistory, setVitalsHistory] = useState<PatientVitalSubmission[]>(
+    () => getVitalsForPatient(activePatientCode)
   );
 
   useEffect(() => {
@@ -79,27 +96,102 @@ export default function Tab51ScheduleVitals({
     );
   };
 
-  const handleBookAppointment = (e: React.FormEvent) => {
+  const handleBookAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
-    const currentDoctor = getAssignedDoctorForPatient(activePatientCode);
-    setAssignedDoctor(currentDoctor);
+    if (!activePatientCode) {
+      onFeedback('Không tìm thấy mã bệnh nhân để đặt lịch.');
+      return;
+    }
 
-    const newAppt: AppointmentItem = {
-      id: `APT-${Date.now().toString().slice(-4)}`,
-      patientCode: activePatientCode,
-      patientName: activePatientName,
-      date: apptDate,
-      timeSlot: apptSlot,
-      doctorName: currentDoctor,
-      reason: apptReason,
-      status: 'Chờ xác nhận',
-      createdAt: new Date().toLocaleString('vi-VN'),
-    };
+    setIsBooking(true);
+    try {
+      const currentDoctor = getAssignedDoctorForPatient(activePatientCode);
+      setAssignedDoctor(currentDoctor);
 
-    pushAppointmentToDoctorStorage(newAppt, `${activePatientName} (${activePatientCode})`);
-    setAppointments(getAppointmentsForPatient(activePatientCode));
+      let createdAppt: AppointmentItem = {
+        id: `APT-${Date.now().toString().slice(-4)}`,
+        patientCode: activePatientCode,
+        patientName: activePatientName,
+        date: apptDate,
+        timeSlot: apptSlot,
+        doctorName: currentDoctor,
+        reason: apptReason,
+        status: 'Chờ xác nhận',
+        createdAt: new Date().toLocaleString('vi-VN'),
+      };
 
-    onFeedback(`Đã đặt lịch khám với ${currentDoctor} và đồng bộ lên hệ thống (5.1).`);
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/appointments`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            patientCode: activePatientCode,
+            patient_code: activePatientCode,
+            patientName: activePatientName,
+            patient_name: activePatientName,
+            doctorName: currentDoctor,
+            doctor_name: currentDoctor,
+            date: apptDate,
+            appointmentDate: apptDate,
+            appointment_date: apptDate,
+            timeSlot: apptSlot,
+            time_slot: apptSlot,
+            reason: apptReason,
+            status: 'Chờ xác nhận',
+          }),
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const saved = data?.appointment || data?.data || data;
+          if (saved && (saved.id || saved.appointment_date || saved.date)) {
+            createdAppt = {
+              id: String(saved.id ?? createdAppt.id),
+              patientCode: String(
+                saved.patientCode || saved.patient_code || activePatientCode
+              )
+                .trim()
+                .toUpperCase(),
+              patientName: String(
+                saved.patientName || saved.patient_name || activePatientName
+              ).trim(),
+              date: String(
+                saved.appointmentDate ||
+                  saved.appointment_date ||
+                  saved.date ||
+                  apptDate
+              ).trim(),
+              timeSlot: String(
+                saved.timeSlot || saved.time_slot || apptSlot
+              ).trim(),
+              doctorName: String(
+                saved.doctorName || saved.doctor_name || currentDoctor
+              ).trim(),
+              reason: String(saved.reason || apptReason).trim(),
+              status:
+                saved.status === 'Đã xác nhận' || saved.status === 'Đã hủy'
+                  ? saved.status
+                  : 'Chờ xác nhận',
+              createdAt: createdAppt.createdAt,
+            };
+          }
+        }
+      } catch (apiErr) {
+        console.warn('Không thể gửi lịch hẹn lên backend, lưu tạm local:', apiErr);
+      }
+
+      pushAppointmentToDoctorStorage(
+        createdAppt,
+        `${activePatientName} (${activePatientCode})`
+      );
+      setAppointments(getAppointmentsForPatient(activePatientCode));
+
+      onFeedback(
+        `Đã đặt lịch khám (${apptDate} • ${apptSlot}) với ${currentDoctor} và đồng bộ lên hệ thống.`
+      );
+    } finally {
+      setIsBooking(false);
+    }
   };
 
   const handleSubmitVitals = (e: React.FormEvent) => {
@@ -154,7 +246,10 @@ export default function Tab51ScheduleVitals({
       alertMessage,
     };
 
-    pushVitalAndAlertToStorage(submission, `${activePatientName} (${activePatientCode})`);
+    pushVitalAndAlertToStorage(
+      submission,
+      `${activePatientName} (${activePatientCode})`
+    );
     setVitalsHistory(getVitalsForPatient(activePatientCode));
 
     if (alertMessage) {
@@ -297,8 +392,8 @@ export default function Tab51ScheduleVitals({
                 key={v.id}
                 className="rounded-lg bg-slate-50 p-2.5 text-xs border border-slate-200"
               >
-                <strong>{v.recordedAt}</strong> • {v.weightKg} kg • HA {v.systolicBp}/{v.diastolicBp}{' '}
-                mmHg • Mạch {v.heartRate} bpm
+                <strong>{v.recordedAt}</strong> • {v.weightKg} kg • HA {v.systolicBp}/
+                {v.diastolicBp} mmHg • Mạch {v.heartRate} bpm
                 {v.alertMessage && (
                   <div className="text-rose-700 font-medium mt-0.5">{v.alertMessage}</div>
                 )}
@@ -360,16 +455,20 @@ export default function Tab51ScheduleVitals({
           </div>
           <button
             type="submit"
-            className="w-full rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 cursor-pointer"
+            disabled={isBooking}
+            className="w-full rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
           >
-            Đặt lịch khám
+            {isBooking ? 'Đang đồng bộ lịch khám...' : 'Đặt lịch khám'}
           </button>
         </form>
 
         <div className="space-y-2 pt-2 border-t border-slate-100">
           <div className="text-xs font-bold text-slate-700">Danh sách lịch khám</div>
           {appointments.map((apt) => (
-            <div key={apt.id} className="rounded-xl border border-slate-200 p-3 text-xs space-y-1">
+            <div
+              key={apt.id}
+              className="rounded-xl border border-slate-200 p-3 text-xs space-y-1"
+            >
               <div className="flex items-center justify-between">
                 <span className="font-bold text-slate-800">
                   {apt.date} • {apt.timeSlot}
