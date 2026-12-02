@@ -1,9 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Login from './Login';
 import Register from './Register';
 import AppLayout from './DoctorDashboard/AppLayout';
 import PatientPortal from './PatientDashboard/PatientPortal';
 import AdminPortal from './AdminDashboard/AdminPortal';
+
+function normalizePatientCode(raw?: string | null): string | null {
+  if (!raw) return null;
+  const match = String(raw).trim().match(/BN-\d{4}-\d+/i);
+  const code = (match ? match[0] : String(raw).trim()).toUpperCase();
+  return code || null;
+}
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
@@ -12,11 +19,11 @@ export default function App() {
   const [username, setUsername] = useState<string>('Bệnh nhân Ngoại trú');
   const [patientCode, setPatientCode] = useState<string | null>(null);
 
-  useEffect(() => {
+  const syncSessionFromStorage = useCallback(() => {
     const token = localStorage.getItem('access_token');
     const role = localStorage.getItem('user_role');
     const savedUsername = localStorage.getItem('username');
-    const savedPatientCode = localStorage.getItem('patient_code');
+    const savedPatientCode = normalizePatientCode(localStorage.getItem('patient_code'));
 
     if (token && role) {
       setIsAuthenticated(true);
@@ -24,18 +31,34 @@ export default function App() {
       if (savedUsername) {
         setUsername(savedUsername);
       }
-      if (savedPatientCode) {
-        setPatientCode(savedPatientCode);
-      }
+      setPatientCode(savedPatientCode);
+    } else {
+      setIsAuthenticated(false);
+      setUserRole(null);
+      setPatientCode(null);
     }
   }, []);
 
+  useEffect(() => {
+    syncSessionFromStorage();
+
+    window.addEventListener('cadiocare-storage-updated', syncSessionFromStorage);
+    window.addEventListener('storage', syncSessionFromStorage);
+    return () => {
+      window.removeEventListener('cadiocare-storage-updated', syncSessionFromStorage);
+      window.removeEventListener('storage', syncSessionFromStorage);
+    };
+  }, [syncSessionFromStorage]);
+
   const handleLoginSuccess = (token: string, role: string, loginUsername: string) => {
-    const latestPatientCode = localStorage.getItem('patient_code');
+    const latestPatientCode = normalizePatientCode(localStorage.getItem('patient_code'));
 
     localStorage.setItem('access_token', token);
     localStorage.setItem('user_role', role);
     localStorage.setItem('username', loginUsername);
+    if (latestPatientCode) {
+      localStorage.setItem('patient_code', latestPatientCode);
+    }
 
     setUsername(loginUsername);
     setUserRole(role);
@@ -59,7 +82,8 @@ export default function App() {
   if (isAuthenticated) {
     const normalizedRole = userRole ? userRole.toUpperCase() : '';
     const currentUsername = username || localStorage.getItem('username') || 'Bệnh nhân Ngoại trú';
-    const currentPatientCode = patientCode || localStorage.getItem('patient_code') || undefined;
+    const currentPatientCode =
+      patientCode || normalizePatientCode(localStorage.getItem('patient_code')) || undefined;
 
     return (
       <div className="App">

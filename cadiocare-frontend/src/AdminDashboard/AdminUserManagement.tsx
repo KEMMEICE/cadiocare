@@ -237,7 +237,6 @@ function mapRawUserToManagedUser(
   };
 }
 
-// Lấy toàn bộ danh sách tài khoản từ Backend nếu có route /api/admin/users hoặc /api/users
 async function fetchAllBackendUsers(lockedSet: Set<string>): Promise<ManagedUser[]> {
   const token = localStorage.getItem('access_token');
   const headers: HeadersInit = {
@@ -273,7 +272,6 @@ async function fetchAllBackendUsers(lockedSet: Set<string>): Promise<ManagedUser
   return [];
 }
 
-// Hàm lấy tài khoản bệnh nhân từ Backend (có fallback nếu endpoint chưa bật hoặc offline)
 async function fetchBackendPatientAccounts(lockedSet: Set<string>): Promise<ManagedUser[]> {
   const token = localStorage.getItem('access_token');
   const headers: HeadersInit = {
@@ -412,13 +410,11 @@ export default function AdminUserManagement() {
     return Array.from(names);
   }, [users]);
 
-  // Modal cấp quyền cho yêu cầu đăng ký mới
   const [approvingReg, setApprovingReg] = useState<PendingRegistrationItem | null>(null);
   const [grantRole, setGrantRole] = useState<UserRole>('DOCTOR');
   const [grantDeptOrCode, setGrantDeptOrCode] = useState('Khoa Tim Mạch');
   const [grantDoctor, setGrantDoctor] = useState<string>(FALLBACK_DOCTORS[0]);
 
-  // Modal đổi mật khẩu (quên mật khẩu / Admin đặt lại)
   const [passwordTargetUser, setPasswordTargetUser] = useState<ManagedUser | null>(null);
   const [activeResetReqId, setActiveResetReqId] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState('');
@@ -438,7 +434,6 @@ export default function AdminUserManagement() {
     []
   );
 
-  // Đồng bộ tài khoản từ Backend (cả danh sách user nếu có và danh sách bệnh nhân)
   const loadBackendPatients = useCallback(async () => {
     setLoadingPatients(true);
     const lockedSet = getLockedSetFromStorage();
@@ -476,7 +471,7 @@ export default function AdminUserManagement() {
           patientCode: code,
           assignedDoctor:
             bu.role === 'PATIENT'
-              ? bu.assignedDoctor || prevItem?.assignedDoctor || getAssignedDoctorForPatient(code)
+              ? getAssignedDoctorForPatient(code) || bu.assignedDoctor || prevItem?.assignedDoctor
               : undefined,
           status: lockedSet.has(key) ? ('Bị khóa' as AccountStatus) : bu.status,
         });
@@ -556,7 +551,6 @@ export default function AdminUserManagement() {
     }
   };
 
-  // Cấp quyền & tạo tài khoản chính thức từ yêu cầu đăng ký
   const handleConfirmGrantPermission = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!approvingReg) return;
@@ -622,7 +616,12 @@ export default function AdminUserManagement() {
       source: 'LOCAL',
     };
 
-    const nextUsers = [createdUser, ...users];
+    const nextUsers = [
+      createdUser,
+      ...users.filter(
+        (u) => u.username.trim().toLowerCase() !== createdUser.username.trim().toLowerCase()
+      ),
+    ];
     const nextRegs = pendingRegs.filter((item) => item.id !== approvingReg.id);
 
     setUsers(nextUsers);
@@ -646,12 +645,11 @@ export default function AdminUserManagement() {
     setBannerMsg(
       syncedToServer
         ? baseMsg
-        : `${baseMsg} (Lưu trên trình duyệt hiện tại; Backend chưa bật API duyệt tài khoản nên máy khác có thể chưa tự thấy).`
+        : `${baseMsg} (Lưu trên trình duyệt hiện tại; nếu máy khác chưa thấy, hãy kiểm tra API duyệt tài khoản ở Backend).`
     );
     setApprovingReg(null);
   };
 
-  // Đổi bác sĩ phụ trách cho tài khoản bệnh nhân hiện có ngay tại bảng Admin
   const handleChangePatientDoctor = (user: ManagedUser, nextDoctor: string) => {
     const code = extractPatientCodeFromUser(user);
     if (code) {
@@ -664,12 +662,19 @@ export default function AdminUserManagement() {
     setUsers(nextUsers);
     syncStorage(nextUsers, pendingRegs, resetRequests);
 
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.1 / 6.2',
+      action: 'Phân công bác sĩ khám cho bệnh nhân',
+      detail: `${user.fullName}${code ? ` (${code})` : ''} • BS phụ trách: ${nextDoctor}`,
+    });
+
     setBannerMsg(
       `Đã cập nhật bác sĩ khám cho ${user.fullName}${code ? ` (${code})` : ''} thành ${nextDoctor}.`
     );
   };
 
-  // Từ chối yêu cầu đăng ký
   const handleRejectRegistration = (reg: PendingRegistrationItem) => {
     const nextRegs = pendingRegs.filter((item) => item.id !== reg.id);
     setPendingRegs(nextRegs);
@@ -686,7 +691,6 @@ export default function AdminUserManagement() {
     setBannerMsg(`Đã từ chối yêu cầu đăng ký của ${reg.fullName}.`);
   };
 
-  // Mở modal đổi mật khẩu cho tài khoản (hoặc xử lý yêu cầu quên mật khẩu)
   const openPasswordModal = (user: ManagedUser, resetReqId: string | null = null) => {
     setPasswordTargetUser(user);
     setActiveResetReqId(resetReqId);
@@ -752,11 +756,18 @@ export default function AdminUserManagement() {
       }
     }
 
-    const nextUsers = users.map((u) =>
-      u.id === passwordTargetUser.id || u.username.trim().toLowerCase() === unameKey
-        ? { ...u, password: cleanPassword }
-        : u
+    const existedInUsers = users.some(
+      (u) => u.id === passwordTargetUser.id || u.username.trim().toLowerCase() === unameKey
     );
+
+    const nextUsers = existedInUsers
+      ? users.map((u) =>
+          u.id === passwordTargetUser.id || u.username.trim().toLowerCase() === unameKey
+            ? { ...u, password: cleanPassword }
+            : u
+        )
+      : [{ ...passwordTargetUser, password: cleanPassword }, ...users];
+
     const nextResets = activeResetReqId
       ? resetRequests.map((r) =>
           r.id === activeResetReqId ? { ...r, status: 'RESOLVED' as const } : r
@@ -778,14 +789,13 @@ export default function AdminUserManagement() {
     setBannerMsg(
       syncedWithServer
         ? `Đã cập nhật mật khẩu mới cho tài khoản ${passwordTargetUser.username} và đồng bộ lên server.`
-        : `Đã cập nhật mật khẩu mới cho ${passwordTargetUser.username} trên trình duyệt này. Lưu ý: Backend chưa phản hồi API đổi mật khẩu nên máy khác vẫn đang dùng mật khẩu cũ.`
+        : `Đã cập nhật mật khẩu mới cho ${passwordTargetUser.username} trên trình duyệt này. Lưu ý: Backend chưa phản hồi API đổi mật khẩu nên máy khác vẫn có thể dùng mật khẩu cũ.`
     );
     setPasswordTargetUser(null);
     setActiveResetReqId(null);
     setNewPassword('');
   };
 
-  // Khóa / mở khóa tài khoản + ghi đồng bộ STORAGE_LOCKED_USERS + gọi API backend nếu có
   const handleToggleLock = async (user: ManagedUser) => {
     const nextStatus: AccountStatus = user.status === 'Hoạt động' ? 'Bị khóa' : 'Hoạt động';
     const nextUsers = users.map((u) => (u.id === user.id ? { ...u, status: nextStatus } : u));
@@ -852,7 +862,6 @@ export default function AdminUserManagement() {
         </div>
       )}
 
-      {/* 1. Hàng chờ cấp quyền cho tài khoản mới đăng ký */}
       {pendingRegs.length > 0 && (
         <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-3">
           <div className="flex items-center justify-between">
@@ -914,7 +923,6 @@ export default function AdminUserManagement() {
         </div>
       )}
 
-      {/* 2. Yêu cầu hỗ trợ quên mật khẩu cần Admin đổi */}
       {pendingResetCount > 0 && (
         <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/5 p-4 space-y-3">
           <div className="flex items-center gap-2 text-xs font-bold text-indigo-300">
@@ -975,7 +983,6 @@ export default function AdminUserManagement() {
         </div>
       )}
 
-      {/* 3. Thanh tìm kiếm, lọc vai trò (bao gồm PATIENT từ backend) & nút đồng bộ */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="relative flex-1 min-w-[260px]">
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -993,10 +1000,10 @@ export default function AdminUserManagement() {
             type="button"
             onClick={loadBackendPatients}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
-            title="Đồng bộ tài khoản bệnh nhân từ Backend"
+            title="Đồng bộ tài khoản từ Backend"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingPatients ? 'animate-spin' : ''}`} />
-            <span>Tải BN từ Backend</span>
+            <span>Tải từ Backend</span>
           </button>
 
           <select
@@ -1013,7 +1020,6 @@ export default function AdminUserManagement() {
         </div>
       </div>
 
-      {/* 4. Bảng danh sách tài khoản (gồm ADMIN, DOCTOR, NURSE và PATIENT từ backend) */}
       <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/60">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
@@ -1136,7 +1142,6 @@ export default function AdminUserManagement() {
         </div>
       </div>
 
-      {/* Modal Cấp quyền & Tạo tài khoản từ yêu cầu đăng ký */}
       {approvingReg && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl space-y-4 text-xs">
@@ -1256,7 +1261,6 @@ export default function AdminUserManagement() {
         </div>
       )}
 
-      {/* Modal Đổi mật khẩu cho người dùng khi quên mật khẩu */}
       {passwordTargetUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl space-y-4 text-xs">

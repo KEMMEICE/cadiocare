@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { HeartPulse, Lock, User, Mail, ShieldCheck, ArrowRight, ArrowLeft } from 'lucide-react';
 import { notifyStorageUpdated } from './utils/cadiocareStorage';
 import {
+  ManagedUser,
+  PendingRegistrationItem,
   STORAGE_ADMIN_USERS,
   STORAGE_PENDING_REGISTRATIONS,
 } from './AdminDashboard/AdminUserManagement';
@@ -10,6 +12,8 @@ interface RegisterProps {
   onRegisterSuccess: () => void;
   onSwitchToLogin: () => void;
 }
+
+const API_BASE_URL = 'https://cadiocare-2.onrender.com';
 
 const generateUniquePatientCode = (existingCodes: string[]) => {
   const normalizedSet = new Set(
@@ -39,10 +43,10 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
     const normalizedLower = trimmedUsername.toLowerCase();
 
     const rawUsers = localStorage.getItem(STORAGE_ADMIN_USERS);
-    const existingUsers: Record<string, any>[] = rawUsers ? JSON.parse(rawUsers) : [];
+    const existingUsers: ManagedUser[] = rawUsers ? JSON.parse(rawUsers) : [];
 
     const rawPending = localStorage.getItem(STORAGE_PENDING_REGISTRATIONS);
-    const existingPending: Record<string, any>[] = rawPending ? JSON.parse(rawPending) : [];
+    const existingPending: PendingRegistrationItem[] = rawPending ? JSON.parse(rawPending) : [];
 
     const isDuplicate =
       existingUsers.some((u) => String(u.username || '').toLowerCase() === normalizedLower) ||
@@ -52,16 +56,28 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
       throw new Error(`Tên đăng nhập "${trimmedUsername}" đã tồn tại hoặc đang chờ duyệt.`);
     }
 
-    const newPendingItem: Record<string, any> = {
+    const newPendingItem: PendingRegistrationItem = {
       id: `reg-${Date.now()}`,
       fullName: trimmedUsername,
       username: trimmedUsername,
       email: trimmedEmail,
       password,
       role,
-      status: 'Chờ duyệt',
+      requestedRole: role,
+      requestedDeptOrCode:
+        role === 'PATIENT' && assignedPatientCode
+          ? `Mã BN: ${assignedPatientCode}`
+          : role === 'DOCTOR'
+          ? 'Khoa Tim Mạch'
+          : 'Phòng Quản trị Hệ thống',
       patientCode: role === 'PATIENT' ? assignedPatientCode : undefined,
       createdAt: new Date().toLocaleString('vi-VN'),
+      note:
+        role === 'PATIENT'
+          ? 'Đăng ký tài khoản bệnh nhân theo dõi suy tim ngoại trú'
+          : role === 'DOCTOR'
+          ? 'Đăng ký tài khoản bác sĩ khám chuyên khoa suy tim'
+          : 'Đăng ký tài khoản quản trị hệ thống',
     };
 
     localStorage.setItem(
@@ -69,6 +85,7 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
       JSON.stringify([newPendingItem, ...existingPending])
     );
     notifyStorageUpdated();
+    return newPendingItem;
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -91,9 +108,9 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
 
     try {
       const rawUsers = localStorage.getItem(STORAGE_ADMIN_USERS);
-      const existingUsers: Record<string, any>[] = rawUsers ? JSON.parse(rawUsers) : [];
+      const existingUsers: ManagedUser[] = rawUsers ? JSON.parse(rawUsers) : [];
       const rawPending = localStorage.getItem(STORAGE_PENDING_REGISTRATIONS);
-      const existingPending: Record<string, any>[] = rawPending ? JSON.parse(rawPending) : [];
+      const existingPending: PendingRegistrationItem[] = rawPending ? JSON.parse(rawPending) : [];
 
       const existingCodes = [...existingUsers, ...existingPending]
         .map((u) => u.patientCode)
@@ -102,24 +119,29 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
       const assignedPatientCode =
         role === 'PATIENT' ? generateUniquePatientCode(existingCodes) : undefined;
 
-      savePendingRegistrationToStorage(assignedPatientCode);
+      const createdPending = savePendingRegistrationToStorage(assignedPatientCode);
 
       try {
-        await fetch('https://cadiocare-2.onrender.com/api/auth/register', {
+        await fetch(`${API_BASE_URL}/api/auth/register`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
+            id: createdPending.id,
             username: trimmedUsername,
+            fullName: trimmedUsername,
             email: email.trim(),
             password,
             role,
+            requestedRole: role,
             patientCode: assignedPatientCode,
+            status: 'Chờ duyệt',
+            isActive: false,
           }),
         });
       } catch {
-        // Bỏ qua nếu backend chưa bật hoặc đang chạy chế độ lưu cục bộ
+        // Bỏ qua nếu backend chưa bật hoặc chưa có route lưu pending
       }
 
       setSuccessMessage(
@@ -141,7 +163,6 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4 font-sans text-slate-100 py-6">
       <div className="w-full max-w-md space-y-6 rounded-3xl bg-slate-900 p-8 shadow-2xl border border-slate-800">
-        {/* Header Logo */}
         <div className="text-center space-y-2">
           <div className="inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-xl shadow-blue-600/30">
             <HeartPulse className="h-8 w-8" />
@@ -150,7 +171,6 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
           <p className="text-xs text-slate-400">Đăng ký tài khoản hệ thống • Phân quyền RBAC</p>
         </div>
 
-        {/* Thông báo lỗi nếu có */}
         {errorMessage && (
           <div className="flex items-center space-x-3 rounded-xl bg-rose-950/80 p-3.5 text-xs text-rose-300 border border-rose-800">
             <ShieldCheck className="h-5 w-5 flex-shrink-0 text-rose-400" />
@@ -158,7 +178,6 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
           </div>
         )}
 
-        {/* Thông báo thành công */}
         {successMessage && (
           <div className="flex items-center space-x-3 rounded-xl bg-emerald-950/80 p-3.5 text-xs text-emerald-300 border border-emerald-800">
             <ShieldCheck className="h-5 w-5 flex-shrink-0 text-emerald-400" />
@@ -166,9 +185,7 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
           </div>
         )}
 
-        {/* Form Đăng ký */}
         <form onSubmit={handleRegister} className="space-y-4">
-          {/* LỰA CHỌN VAI TRÒ KHI ĐĂNG KÝ (RBAC) */}
           <div className="space-y-1.5">
             <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">
               Chọn vai trò hệ thống (RBAC):
@@ -288,7 +305,6 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }: Registe
           </button>
         </form>
 
-        {/* Quay lại trang đăng nhập */}
         <div className="border-t border-slate-800 pt-4 text-center">
           <button
             onClick={onSwitchToLogin}

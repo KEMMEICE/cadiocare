@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Bell, Calendar, CheckCircle2, FileText, HeartPulse, Pill } from 'lucide-react';
 import {
   getNotificationsForPatient,
+  notifyStorageUpdated,
   PatientNotificationItem as StorageNotificationItem,
   STORAGE_KEYS,
 } from '../utils/cadiocareStorage';
@@ -135,23 +136,34 @@ export default function PatientPortal({
       try {
         const rawAll = localStorage.getItem(STORAGE_KEYS.NOTIFICATIONS);
         const allItems: StorageNotificationItem[] = rawAll ? JSON.parse(rawAll) : [];
+        const currentPatientExisting = allItems.filter(
+          (item) =>
+            String(item.patientCode || '').trim().toLowerCase() ===
+            resolvedPatientCode.trim().toLowerCase()
+        );
+        const existingById = new Map(currentPatientExisting.map((i) => [i.id, i]));
         const otherPatientsItems = allItems.filter(
           (item) =>
             String(item.patientCode || '').trim().toLowerCase() !==
             resolvedPatientCode.trim().toLowerCase()
         );
-        const mappedNext: StorageNotificationItem[] = next.map((n) => ({
-          id: n.id,
-          patientCode: resolvedPatientCode,
-          category: n.category,
-          title: n.title,
-          createdAt: new Date().toLocaleString('vi-VN'),
-          read: n.read,
-        }));
+        const mappedNext: StorageNotificationItem[] = next.map((n) => {
+          const oldItem = existingById.get(n.id);
+          return {
+            ...(oldItem || {}),
+            id: n.id,
+            patientCode: resolvedPatientCode,
+            category: oldItem?.category || n.category,
+            title: n.title,
+            createdAt: oldItem?.createdAt || new Date().toLocaleString('vi-VN'),
+            read: n.read,
+          };
+        });
         localStorage.setItem(
           STORAGE_KEYS.NOTIFICATIONS,
           JSON.stringify([...mappedNext, ...otherPatientsItems])
         );
+        notifyStorageUpdated();
       } catch {}
       return next;
     });
@@ -182,6 +194,7 @@ export default function PatientPortal({
         STORAGE_KEYS.NOTIFICATIONS,
         JSON.stringify([newStorageItem, ...allItems])
       );
+      notifyStorageUpdated();
     } catch (err) {
       console.error('Lỗi lưu thông báo bệnh nhân:', err);
     }

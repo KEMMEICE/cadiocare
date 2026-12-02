@@ -131,7 +131,7 @@ function resolvePatientCodeForAccount(managedUser: any | null, accountUsername: 
       : '');
 
   if (directCode && String(directCode).trim().toUpperCase() !== 'BN-2026-0891') {
-    return String(directCode).trim();
+    return String(directCode).trim().toUpperCase();
   }
 
   const cleanUser = accountUsername.trim().toLowerCase();
@@ -142,7 +142,7 @@ function resolvePatientCodeForAccount(managedUser: any | null, accountUsername: 
   const mapKey = `cadiocare_user_patient_code_${cleanUser}`;
   const savedForUser = localStorage.getItem(mapKey);
   if (savedForUser && savedForUser.trim()) {
-    return savedForUser.trim();
+    return savedForUser.trim().toUpperCase();
   }
 
   const randomNum = Math.floor(1000 + Math.random() * 9000);
@@ -245,9 +245,16 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
     let resolvedDoctorCode: string | undefined;
 
     if (finalRole === 'PATIENT') {
-      resolvedPatientCode =
-        extraUserInfo?.patientCode || resolvePatientCodeForAccount(managedUser, accountUsername);
+      resolvedPatientCode = String(
+        extraUserInfo?.patientCode || resolvePatientCodeForAccount(managedUser, accountUsername)
+      )
+        .trim()
+        .toUpperCase();
       localStorage.setItem('patient_code', resolvedPatientCode);
+      localStorage.setItem(
+        `cadiocare_user_patient_code_${accountUsername.trim().toLowerCase()}`,
+        resolvedPatientCode
+      );
     } else if (finalRole === 'DOCTOR') {
       resolvedDoctorCode =
         extraUserInfo?.staffCode || resolveDoctorCodeForAccount(managedUser, accountUsername);
@@ -315,6 +322,7 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
       if (response.ok) {
         const payload = data?.user || data?.data || data;
         const effectiveUsername = payload.username || managedUser?.username || trimmedUsername;
+        const activeManagedUser = findAdminManagedUser(effectiveUsername) || managedUser;
 
         if (
           isUserPendingApproval(effectiveUsername) ||
@@ -337,12 +345,12 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
           return;
         }
 
-        const finalRole = payload.role || managedUser?.role || 'DOCTOR';
+        const finalRole = payload.role || activeManagedUser?.role || 'DOCTOR';
         completeAuthenticatedSession(
           data.access_token || payload.token || `backend_session_${Date.now()}`,
           finalRole,
           effectiveUsername,
-          managedUser,
+          activeManagedUser,
           {
             fullName: payload.full_name || payload.fullName,
             email: payload.email,
@@ -371,7 +379,9 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
         return;
       }
 
-      throw new Error(data.detail || data.message || 'Đăng nhập thất bại. Vui lòng kiểm tra lại thông tin.');
+      throw new Error(
+        data.detail || data.message || 'Đăng nhập thất bại. Vui lòng kiểm tra lại thông tin.'
+      );
     } catch (err: any) {
       // Fallback khi mất kết nối tới server hoặc route chưa tồn tại
       const overriddenPass =
