@@ -72,6 +72,9 @@ export default function App() {
     sessionStorage.removeItem('user_role');
     sessionStorage.removeItem('username');
     sessionStorage.removeItem('patient_code');
+    sessionStorage.removeItem('doctor_code');
+    sessionStorage.removeItem('full_name');
+    sessionStorage.removeItem('cadiocare_current_user');
 
     setIsAuthenticated(false);
     setUserRole(null);
@@ -89,14 +92,15 @@ export default function App() {
       <div className="App">
         {normalizedRole === 'PATIENT' ? (
           <PatientPortal
+            key={`patient-${currentUsername}-${currentPatientCode || ''}`}
             username={currentUsername}
             patientCode={currentPatientCode}
             onLogout={handleLogout}
           />
         ) : normalizedRole === 'ADMIN' ? (
-          <AdminPortal />
+          <AdminPortal key={`admin-${currentUsername}`} />
         ) : (
-          <AppLayout />
+          <AppLayout key={`doctor-${currentUsername}`} />
         )}
       </div>
     );

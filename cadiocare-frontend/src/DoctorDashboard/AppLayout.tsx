@@ -26,6 +26,8 @@ import HospitalDataIntegration from './HospitalDataIntegration';
 import {
   acknowledgeAlertInStorage,
   appendAuditLog,
+  getAssignedDoctorForPatient,
+  matchesDoctorIdentifier,
   PatientVitalSubmission,
   pushDoctorNotificationToPatient,
   SharedAlertItem,
@@ -68,6 +70,7 @@ interface ActiveDoctorSessionInfo {
   fullName: string;
   staffCode: string;
   department: string;
+  role: string;
 }
 
 export interface AppLayoutProps {
@@ -112,12 +115,21 @@ function resolveCurrentDoctorInfo(): ActiveDoctorSessionInfo {
         localStorage.getItem('department') ||
         'Khoa Tim mạch'
     ).trim();
+    const role = String(
+      parsedUser?.role ||
+        sessionStorage.getItem('user_role') ||
+        localStorage.getItem('user_role') ||
+        'DOCTOR'
+    )
+      .trim()
+      .toUpperCase();
 
     return {
       username,
       fullName: fullName || 'Bác sĩ điều trị',
       staffCode: staffCode || 'BS-NEW',
       department: department || 'Khoa Tim mạch',
+      role,
     };
   } catch {
     const fallbackUser = String(
@@ -128,8 +140,25 @@ function resolveCurrentDoctorInfo(): ActiveDoctorSessionInfo {
       fullName: fallbackUser || 'Bác sĩ điều trị',
       staffCode: fallbackUser ? `BS-${fallbackUser.slice(0, 6).toUpperCase()}` : 'BS-NEW',
       department: 'Khoa Tim mạch',
+      role: String(
+        sessionStorage.getItem('user_role') || localStorage.getItem('user_role') || 'DOCTOR'
+      ).toUpperCase(),
     };
   }
+}
+
+function isAlertBelongsToDoctor(
+  alertItem: SharedAlertItem,
+  doctorInfo: ActiveDoctorSessionInfo
+): boolean {
+  if (doctorInfo.role === 'ADMIN') return true;
+  const assignedDoc =
+    alertItem.assigned_doctor || getAssignedDoctorForPatient(alertItem.patient_code);
+  return matchesDoctorIdentifier(assignedDoc, [
+    doctorInfo.username,
+    doctorInfo.fullName,
+    doctorInfo.staffCode,
+  ]);
 }
 
 const FALLBACK_ACTIVE_TEMPLATES: AdminMedicalTemplate[] = [
@@ -194,7 +223,6 @@ function DoctorVisitDetailView({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  // State đồng bộ mẫu bệnh án từ Admin (6.3)
   const [activeTemplates, setActiveTemplates] =
     useState<AdminMedicalTemplate[]>(FALLBACK_ACTIVE_TEMPLATES);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
@@ -353,7 +381,6 @@ function DoctorVisitDetailView({
       filledFieldsText ? ` (${filledFieldsText})` : ''
     } ${trimmed}`.trim();
 
-    // 1. Lưu kết quả/ghi nhận lượt khám vào kho chung (Tab 5.2)
     try {
       const rawRes = localStorage.getItem(STORAGE_KEYS.PUBLISHED_RESULTS);
       const currentRes = rawRes ? JSON.parse(rawRes) : [];
@@ -374,7 +401,6 @@ function DoctorVisitDetailView({
       console.error('Lỗi lưu ghi nhận lượt khám:', err);
     }
 
-    // 2. Gửi thông báo phản hồi cho Bệnh nhân (Tab 5.4)
     pushDoctorNotificationToPatient({
       patientCode,
       category: 'PHẢN HỒI BÁC SĨ',
@@ -383,7 +409,6 @@ function DoctorVisitDetailView({
       doctorName,
     });
 
-    // 3. Ghi Audit Log (1.4 / 4.1)
     appendAuditLog({
       actor: doctorName,
       role: 'DOCTOR',
@@ -443,7 +468,6 @@ function DoctorVisitDetailView({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 space-y-6">
-          {/* Cảnh báo & xác nhận uống thuốc từ bệnh nhân */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h2 className="flex items-center space-x-2 text-sm font-bold text-slate-900">
@@ -525,7 +549,6 @@ function DoctorVisitDetailView({
             )}
           </div>
 
-          {/* Lịch sử chỉ số sinh hiệu bệnh nhân gửi */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h2 className="flex items-center space-x-2 text-sm font-bold text-slate-900">
@@ -569,7 +592,6 @@ function DoctorVisitDetailView({
           </div>
         </div>
 
-        {/* Ghi nhận thông tin khám lâm sàng + Mẫu bệnh án từ Admin 6.3 */}
         <form
           onSubmit={handleSaveNote}
           className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4 h-fit"
@@ -581,7 +603,6 @@ function DoctorVisitDetailView({
             </h2>
           </div>
 
-          {/* Khối chọn & nhập liệu theo Mẫu Bệnh Án Chuẩn (6.3) */}
           <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
@@ -613,7 +634,6 @@ function DoctorVisitDetailView({
               </p>
             )}
 
-            {/* Render danh sách trường cấu hình của mẫu */}
             {currentTemplate?.fields && currentTemplate.fields.length > 0 && (
               <div className="space-y-2.5 pt-2.5 border-t border-indigo-100">
                 {currentTemplate.fields.map((field) => {
@@ -744,28 +764,31 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [selectedVisitPatientCode, setSelectedVisitPatientCode] = useState<string | null>(null);
 
-  // State cho chuông cảnh báo từ bệnh nhân
   const [bellOpen, setBellOpen] = useState(false);
   const [sharedAlerts, setSharedAlerts] = useState<SharedAlertItem[]>([]);
   const bellRef = useRef<HTMLDivElement>(null);
 
   const loadSharedAlerts = useCallback(() => {
     try {
+      const currentDoctor = resolveCurrentDoctorInfo();
       const raw = localStorage.getItem(STORAGE_KEYS.ALERTS);
       const parsed: SharedAlertItem[] = raw ? JSON.parse(raw) : [];
-      setSharedAlerts(Array.isArray(parsed) ? parsed : []);
+      const list = Array.isArray(parsed) ? parsed : [];
+      setSharedAlerts(list.filter((item) => isAlertBelongsToDoctor(item, currentDoctor)));
     } catch (err) {
       console.error('Lỗi đọc cảnh báo trên chuông:', err);
     }
   }, []);
 
   useEffect(() => {
+    const currentDoctor = resolveCurrentDoctorInfo();
+    setDoctorInfo(currentDoctor);
     loadSharedAlerts();
-    setDoctorInfo(resolveCurrentDoctorInfo());
 
     const handleSync = () => {
+      const latestDoctor = resolveCurrentDoctorInfo();
+      setDoctorInfo(latestDoctor);
       loadSharedAlerts();
-      setDoctorInfo(resolveCurrentDoctorInfo());
     };
 
     window.addEventListener('cadiocare-storage-updated', handleSync);
@@ -815,7 +838,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
   };
 
   const handleLogoutSystem = () => {
-    // Chỉ xóa thông tin phiên, giữ nguyên dữ liệu lịch sử, nhật ký & lịch hẹn
     sessionStorage.removeItem('access_token');
     sessionStorage.removeItem('user_role');
     sessionStorage.removeItem('username');
@@ -833,11 +855,10 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
   };
 
   const pendingAlerts = sharedAlerts.filter((a) => a.status === 'PENDING');
-  const badgeCount = pendingAlerts.length > 0 ? pendingAlerts.length : 3;
+  const badgeCount = pendingAlerts.length;
 
   return (
     <div className="flex h-screen bg-slate-100 font-sans text-slate-800 overflow-hidden">
-      {/* 1. SIDEBAR BÊN TRÁI */}
       {sidebarOpen && (
         <div
           className="fixed inset-0 z-40 bg-slate-900/50 backdrop-blur-sm lg:hidden transition-opacity"
@@ -852,7 +873,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
         ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}
       `}
       >
-        {/* Sidebar Header */}
         <div className="flex h-20 items-center justify-between px-6 border-b border-slate-800 bg-slate-950/50">
           <div className="flex items-center space-x-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-red-600 text-white shadow-lg shadow-red-600/30">
@@ -876,7 +896,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
           </button>
         </div>
 
-        {/* Trạng thái HL7/FHIR Gateway */}
         <div className="mx-4 my-4 rounded-xl bg-slate-800/60 p-3.5 border border-slate-700/60 flex items-center justify-between text-xs shadow-inner">
           <div className="flex items-center space-x-2.5">
             <span className="relative flex h-2.5 w-2.5">
@@ -890,7 +909,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
           </span>
         </div>
 
-        {/* Menu Điều hướng */}
         <nav className="flex-1 space-y-3 px-4 py-2 overflow-y-auto">
           <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">
             Phân hệ chuyên môn
@@ -949,7 +967,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
           })}
         </nav>
 
-        {/* Widget AI-CDSS */}
         <div className="mx-4 mb-4 rounded-2xl bg-gradient-to-br from-blue-950/60 to-slate-900 p-4 border border-blue-900/40 text-xs space-y-2">
           <div className="flex items-center space-x-2 text-blue-400 font-bold">
             <Stethoscope className="h-4 w-4" />
@@ -960,7 +977,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
           </p>
         </div>
 
-        {/* Sidebar Footer */}
         <div className="border-t border-slate-800 p-4 bg-slate-950/60 text-xs text-slate-400">
           <div className="flex justify-between items-center">
             <span>
@@ -973,9 +989,7 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
         </div>
       </aside>
 
-      {/* 2. KHU VỰC CHÍNH BÊN PHẢI (TOPBAR + MAIN CONTENT) */}
       <div className="flex flex-1 flex-col overflow-hidden">
-        {/* Topbar */}
         <header className="flex h-20 items-center justify-between border-b border-slate-200 bg-white px-6 shadow-sm z-30">
           <div className="flex items-center space-x-4">
             <button
@@ -997,7 +1011,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
           </div>
 
           <div className="flex items-center space-x-4">
-            {/* Nút chuông thông báo + Popover danh sách cảnh báo từ bệnh nhân */}
             <div ref={bellRef} className="relative">
               <button
                 type="button"
@@ -1005,9 +1018,11 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
                 className="relative rounded-xl border border-slate-200 p-2.5 text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer"
               >
                 <Bell className="h-5 w-5" />
-                <span className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-600 text-[10px] font-bold text-white shadow ring-2 ring-white animate-bounce">
-                  {badgeCount}
-                </span>
+                {badgeCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-600 text-[10px] font-bold text-white shadow ring-2 ring-white animate-bounce">
+                    {badgeCount}
+                  </span>
+                )}
               </button>
 
               {bellOpen && (
@@ -1127,7 +1142,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
 
             <div className="h-8 w-px bg-slate-200" />
 
-            {/* Khu vực tên bác sĩ & đăng xuất */}
             <div className="relative">
               <div
                 onClick={() => setIsDropdownOpen(!isDropdownOpen)}
@@ -1149,7 +1163,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
                 <ChevronDown className="h-4 w-4 text-slate-400" />
               </div>
 
-              {/* Menu thả xuống đăng xuất */}
               {isDropdownOpen && (
                 <div className="absolute right-0 mt-2 w-52 rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl py-2 z-50">
                   <div className="px-4 py-2 border-b border-slate-800">
@@ -1171,7 +1184,6 @@ export default function AppLayout({ onLogout }: AppLayoutProps) {
           </div>
         </header>
 
-        {/* 3. VÙNG RENDER NỘI DUNG */}
         <main className="flex-1 overflow-y-auto p-6 md:p-8 bg-slate-50">
           {activeTab === 'reception' &&
             (selectedVisitPatientCode ? (

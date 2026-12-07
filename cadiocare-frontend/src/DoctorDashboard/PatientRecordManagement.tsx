@@ -6,7 +6,7 @@ import {
   X,
   Stethoscope,
   Calendar,
-  Clock
+  Clock,
 } from 'lucide-react';
 import {
   AppointmentItem,
@@ -42,14 +42,15 @@ export interface PatientRecord {
   doctorInCharge: string;
   doctorUsername?: string;
   lastUpdated: string;
-  appointmentTime?: string; // Khung giờ hẹn (Bổ sung phục vụ Tiểu mục 1.2)
-  appointments?: AppointmentItem[]; // Lưu toàn bộ danh sách lịch hẹn của bệnh nhân
-  latestVitals?: string; // Đồng bộ sinh hiệu từ Portal Bệnh nhân
+  appointmentTime?: string;
+  appointments?: AppointmentItem[];
+  latestVitals?: string;
 }
 
 interface CurrentDoctorContext {
   username: string;
   fullName: string;
+  staffCode: string;
   role: string;
 }
 
@@ -57,20 +58,37 @@ const CURRENT_USER_STORAGE_KEY = 'cadiocare_current_user';
 
 function getCurrentDoctorContext(): CurrentDoctorContext {
   try {
-    const raw = localStorage.getItem(CURRENT_USER_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : null;
+    const rawSession = sessionStorage.getItem(CURRENT_USER_STORAGE_KEY);
+    const rawLocal = localStorage.getItem(CURRENT_USER_STORAGE_KEY);
+    const parsed = rawSession ? JSON.parse(rawSession) : rawLocal ? JSON.parse(rawLocal) : null;
+
     const username = String(
-      parsed?.username || localStorage.getItem('username') || ''
+      parsed?.username ||
+        sessionStorage.getItem('username') ||
+        localStorage.getItem('username') ||
+        ''
     ).trim();
     const fullName = String(
       parsed?.fullName ||
         parsed?.full_name ||
+        sessionStorage.getItem('full_name') ||
         localStorage.getItem('full_name') ||
         username ||
         'Bác sĩ điều trị'
     ).trim();
+    const staffCode = String(
+      parsed?.staffCode ||
+        parsed?.employeeCode ||
+        parsed?.doctorCode ||
+        sessionStorage.getItem('doctor_code') ||
+        localStorage.getItem('doctor_code') ||
+        ''
+    ).trim();
     const role = String(
-      parsed?.role || localStorage.getItem('user_role') || 'DOCTOR'
+      parsed?.role ||
+        sessionStorage.getItem('user_role') ||
+        localStorage.getItem('user_role') ||
+        'DOCTOR'
     )
       .trim()
       .toUpperCase();
@@ -78,14 +96,20 @@ function getCurrentDoctorContext(): CurrentDoctorContext {
     return {
       username,
       fullName: fullName || 'Bác sĩ điều trị',
+      staffCode,
       role,
     };
   } catch {
-    const fallbackUser = String(localStorage.getItem('username') || '').trim();
+    const fallbackUser = String(
+      sessionStorage.getItem('username') || localStorage.getItem('username') || ''
+    ).trim();
     return {
       username: fallbackUser,
       fullName: fallbackUser || 'Bác sĩ điều trị',
-      role: String(localStorage.getItem('user_role') || 'DOCTOR').toUpperCase(),
+      staffCode: '',
+      role: String(
+        sessionStorage.getItem('user_role') || localStorage.getItem('user_role') || 'DOCTOR'
+      ).toUpperCase(),
     };
   }
 }
@@ -98,15 +122,19 @@ function isPatientAssignedToDoctor(
   patient: PatientRecord,
   doctor: CurrentDoctorContext
 ): boolean {
+  if (doctor.role === 'ADMIN') return true;
+
   const docUser = normalizeText(doctor.username);
   const docName = normalizeText(doctor.fullName);
+  const docCode = normalizeText(doctor.staffCode);
   const pDocUser = normalizeText(patient.doctorUsername);
   const pDocName = normalizeText(patient.doctorInCharge);
 
   if (docUser && pDocUser && pDocUser === docUser) return true;
-  if (docName && pDocName && pDocName === docName) return true;
-  if (docUser && pDocName && pDocName === docUser) return true;
+  if (docUser && pDocName && (pDocName === docUser || pDocName.includes(docUser))) return true;
+  if (docName && pDocName && (pDocName === docName || pDocName.includes(docName))) return true;
   if (docName && pDocUser && pDocUser === docName) return true;
+  if (docCode && pDocName && pDocName.includes(docCode)) return true;
 
   return false;
 }
@@ -168,6 +196,14 @@ function normalizeBackendPatient(raw: any): PatientRecord {
     parseInt(String(raw?.lvef || '35').replace('%', ''), 10) ||
     35;
 
+  const explicitDoctor = String(
+    raw?.doctorInCharge ||
+      raw?.assignedDoctor ||
+      raw?.doctorUsername ||
+      raw?.doctor_username ||
+      ''
+  ).trim();
+
   return {
     id: String(raw?.id ?? `p-${codeUpper}`),
     patientCode: codeUpper,
@@ -179,13 +215,7 @@ function normalizeBackendPatient(raw: any): PatientRecord {
     lvefValue: lvefNum,
     nyha: normalizedNyha,
     status: normalizedStatus,
-    doctorInCharge: String(
-      raw?.doctorInCharge ||
-        raw?.assignedDoctor ||
-        raw?.doctorUsername ||
-        raw?.doctor_username ||
-        getAssignedDoctorForPatient(codeUpper)
-    ).trim(),
+    doctorInCharge: explicitDoctor || getAssignedDoctorForPatient(codeUpper),
     doctorUsername:
       String(raw?.doctorUsername || raw?.doctor_username || '').trim() || undefined,
     lastUpdated: String(raw?.updatedAt || raw?.updated_at || 'Vừa cập nhật').trim(),
@@ -193,58 +223,6 @@ function normalizeBackendPatient(raw: any): PatientRecord {
     appointments: [],
   };
 }
-
-// --- DỮ LIỆU MẪU (CHỈ DÙNG CHO BÁC SĨ MẶC ĐỊNH CŨ KHI CHƯA CÓ KHO LƯU TRỮ) ---
-const DEFAULT_SEED_PATIENTS: PatientRecord[] = [
-  {
-    id: 'p-1',
-    patientCode: 'BN-2026-0891',
-    fullName: 'Trần Văn Mạnh',
-    age: 72,
-    gender: 'Nam',
-    cccd: '001054002341',
-    hfType: 'HFrEF',
-    lvefValue: 32,
-    nyha: 'III',
-    status: 'Đang khám',
-    doctorInCharge: 'BS.CKII Nguyễn Văn An',
-    doctorUsername: 'bs_an',
-    lastUpdated: 'Hôm nay, 08:15',
-    appointmentTime: '08:30 - Lịch hẹn hôm nay',
-  },
-  {
-    id: 'p-2',
-    patientCode: 'BN-2026-0642',
-    fullName: 'Lê Thị Hòa',
-    age: 68,
-    gender: 'Nữ',
-    cccd: '001158004123',
-    hfType: 'HFpEF',
-    lvefValue: 54,
-    nyha: 'II',
-    status: 'Chờ khám',
-    doctorInCharge: 'ThS.BS Trần Thị Mai',
-    doctorUsername: 'bs_mai',
-    lastUpdated: 'Hôm qua, 14:30',
-    appointmentTime: '09:45 - Lịch hẹn hôm nay',
-  },
-  {
-    id: 'p-3',
-    patientCode: 'BN-2026-0115',
-    fullName: 'Nguyễn Đình Phúc',
-    age: 65,
-    gender: 'Nam',
-    cccd: '001061009876',
-    hfType: 'HFmrEF',
-    lvefValue: 44,
-    nyha: 'I',
-    status: 'Đã hoàn tất',
-    doctorInCharge: 'BS.CKI Lê Hoàng Nam',
-    doctorUsername: 'bs_nam',
-    lastUpdated: '28/10/2026',
-    appointmentTime: '14:00 - Đã khám xong',
-  },
-];
 
 function mapStoredRecordToPatientRecord(rec: HeartFailurePatientRecord): PatientRecord {
   const codeUpper = rec.patientCode.toUpperCase();
@@ -315,7 +293,15 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
   const syncSharedPatientData = useCallback(async () => {
     try {
       const doctor = getCurrentDoctorContext();
-      setCurrentDoctor(doctor);
+      setCurrentDoctor((prevDoctor) => {
+        const changed =
+          normalizeText(prevDoctor.username) !== normalizeText(doctor.username) ||
+          normalizeText(prevDoctor.fullName) !== normalizeText(doctor.fullName);
+        if (changed) {
+          setPatients([]);
+        }
+        return doctor;
+      });
 
       const latestVitalsByCode = new Map<string, PatientVitalSubmission>();
       const sharedVitalsRaw = localStorage.getItem(STORAGE_KEYS.VITALS);
@@ -348,10 +334,14 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         apptsByCode.set(codeKey, existingList);
       };
 
-      // 1. Lấy hồ sơ bệnh nhân từ Backend PostgreSQL
+      // 1. Lấy hồ sơ bệnh nhân theo đúng tài khoản bác sĩ từ Backend
       let backendPatients: PatientRecord[] = [];
       try {
-        const patientsRes = await fetch(`${API_BASE_URL}/api/patients`);
+        const patientsQuery =
+          doctor.role !== 'ADMIN' && doctor.username
+            ? `?doctor_username=${encodeURIComponent(doctor.username)}`
+            : '';
+        const patientsRes = await fetch(`${API_BASE_URL}/api/patients${patientsQuery}`);
         if (patientsRes.ok) {
           const pData = await patientsRes.json();
           const rawPatients = Array.isArray(pData?.patients)
@@ -367,7 +357,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         console.warn('Không thể tải hồ sơ bệnh nhân từ backend:', pErr);
       }
 
-      // 2. Lấy lịch hẹn từ Backend PostgreSQL trước để đồng bộ giữa các máy
+      // 2. Lấy lịch hẹn theo đúng tài khoản bác sĩ từ Backend
       let loadedBackendAppts = false;
       try {
         const query =
@@ -384,43 +374,53 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
             : [];
           const normalizedBackendAppts = backendList.map(normalizeBackendAppointment);
           normalizedBackendAppts.forEach(addAppointmentToMap);
-          localStorage.setItem(
-            STORAGE_KEYS.APPOINTMENTS,
-            JSON.stringify(normalizedBackendAppts)
-          );
+          if (doctor.role === 'ADMIN' || !doctor.username) {
+            localStorage.setItem(
+              STORAGE_KEYS.APPOINTMENTS,
+              JSON.stringify(normalizedBackendAppts)
+            );
+          }
           loadedBackendAppts = true;
         }
       } catch (apiErr) {
         console.warn('Không thể tải lịch hẹn từ backend, dùng dữ liệu local:', apiErr);
       }
 
-      // 3. Bổ sung thêm lịch hẹn có trong localStorage (nếu chưa tải thành công từ backend)
+      // 3. Lịch hẹn từ localStorage (chỉ lấy lịch hẹn thuộc bác sĩ hiện tại nếu không phải ADMIN)
       const sharedApptsRaw = localStorage.getItem(STORAGE_KEYS.APPOINTMENTS);
       if (!loadedBackendAppts && sharedApptsRaw) {
         const sharedAppts: AppointmentItem[] = JSON.parse(sharedApptsRaw);
         if (Array.isArray(sharedAppts)) {
-          sharedAppts.forEach((apt) =>
-            addAppointmentToMap(normalizeBackendAppointment(apt))
-          );
+          sharedAppts
+            .map(normalizeBackendAppointment)
+            .filter((apt) => {
+              if (doctor.role === 'ADMIN') return true;
+              const docUser = normalizeText(doctor.username);
+              const docName = normalizeText(doctor.fullName);
+              const aptDoc = normalizeText(apt.doctorName);
+              return (
+                (docUser && (aptDoc === docUser || aptDoc.includes(docUser))) ||
+                (docName && (aptDoc === docName || aptDoc.includes(docName)))
+              );
+            })
+            .forEach(addAppointmentToMap);
         }
       }
 
-      const hasStoredPatients = Boolean(localStorage.getItem(STORAGE_KEYS.PATIENTS));
-      const storedPortalPatients = getStoredPatients().map(mapStoredRecordToPatientRecord);
+      const storedPortalPatients = getStoredPatients()
+        .map(mapStoredRecordToPatientRecord)
+        .filter((p) => isPatientAssignedToDoctor(p, doctor));
 
       setPatients((prev) => {
         const baseMap = new Map<string, PatientRecord>();
+        const validPrev = prev.filter((p) => isPatientAssignedToDoctor(p, doctor));
 
-        if (backendPatients.length === 0 && !hasStoredPatients && prev.length === 0) {
-          DEFAULT_SEED_PATIENTS.forEach((p) => {
-            baseMap.set(p.patientCode.toUpperCase(), { ...p });
-          });
-        }
-
-        [...backendPatients, ...storedPortalPatients, ...prev].forEach((p) => {
+        // Không tự động đổ DEFAULT_SEED_PATIENTS cho bác sĩ mới
+        [...backendPatients, ...storedPortalPatients, ...validPrev].forEach((p) => {
           const codeKey = String(p.patientCode || '').trim().toUpperCase();
           if (!codeKey) return;
-          const assignedDoc = p.doctorInCharge || getAssignedDoctorForPatient(codeKey);
+          const assignedDoc =
+            p.doctorInCharge || doctor.fullName || getAssignedDoctorForPatient(codeKey);
 
           if (!baseMap.has(codeKey)) {
             baseMap.set(codeKey, {
@@ -477,7 +477,8 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
           let nextLastUpdated = p.lastUpdated;
           let nextAppointmentTime = p.appointmentTime;
           let nextFullName = p.fullName;
-          const nextDoctor = p.doctorInCharge || getAssignedDoctorForPatient(codeKey);
+          const nextDoctor =
+            p.doctorInCharge || doctor.fullName || getAssignedDoctorForPatient(codeKey);
 
           if (matchedVital) {
             if (
@@ -698,6 +699,8 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         if (saved) {
           newRecord = {
             ...normalizeBackendPatient(saved),
+            doctorInCharge: saved?.doctorInCharge || saved?.assignedDoctor || assignedDoc,
+            doctorUsername: saved?.doctorUsername || saved?.doctor_username || activeDoctor.username,
             appointmentTime: newRecord.appointmentTime,
             appointments: [],
           };
@@ -708,27 +711,6 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
     }
 
     const existingAll = getStoredPatients();
-    const baseAll =
-      existingAll.length > 0
-        ? existingAll
-        : patients.map((item) => ({
-            id: item.id,
-            patientCode: item.patientCode,
-            fullName: item.fullName,
-            age: item.age,
-            gender: item.gender,
-            cccd: item.cccd,
-            hfType: item.hfType,
-            lvef: `${item.lvefValue}%`,
-            nyha: `NYHA ${item.nyha}`,
-            visitStatus: (item.status === 'Cấp cứu' ? 'Chờ khám' : item.status) as
-              | 'Chờ khám'
-              | 'Đang khám'
-              | 'Đã hoàn tất',
-            assignedDoctor: item.doctorInCharge,
-            updatedAt: item.lastUpdated,
-          }));
-
     const nextAllStored: Array<
       HeartFailurePatientRecord & { assignedDoctorUsername?: string }
     > = [
@@ -747,7 +729,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         assignedDoctorUsername: newRecord.doctorUsername,
         updatedAt: newRecord.lastUpdated,
       },
-      ...baseAll,
+      ...existingAll,
     ];
 
     saveStoredPatients(nextAllStored);
@@ -787,6 +769,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
         </div>
 
         <button
+          type="button"
           onClick={() => setIsModalOpen(true)}
           className="inline-flex items-center justify-center rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white shadow-md shadow-blue-500/20 hover:bg-blue-700 transition-colors cursor-pointer"
         >
@@ -824,6 +807,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
             </button>
 
             <button
+              type="button"
               onClick={() => setAppointmentFilterOnly(!appointmentFilterOnly)}
               className={`inline-flex items-center space-x-1.5 rounded-xl px-3 py-2 text-xs font-bold transition-all cursor-pointer border ${
                 appointmentFilterOnly
@@ -1015,6 +999,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                     </td>
                     <td className="px-6 py-4 text-right space-x-2">
                       <button
+                        type="button"
                         onClick={() => onOpenDoctorDashboard(patient.patientCode)}
                         className="inline-flex items-center rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-bold text-white shadow-sm hover:bg-blue-700 transition-colors cursor-pointer"
                       >
@@ -1039,6 +1024,7 @@ export default function PatientRecordManagement({ onOpenDoctorDashboard }: Props
                 <h3 className="text-base font-bold text-slate-900">Tạo Hồ Sơ Bệnh Án Mới</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setIsModalOpen(false)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 cursor-pointer"
               >

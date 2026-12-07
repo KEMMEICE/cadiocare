@@ -116,6 +116,21 @@ const MAX_AUDIT_LOGS = 300;
 const MAX_VITALS_RECORDS = 200;
 const DEFAULT_DOCTOR_NAME = 'BS.CKII Nguyễn Văn An';
 
+function normalizeStr(val?: string): string {
+  return String(val || '').trim().toLowerCase();
+}
+
+export function matchesDoctorIdentifier(
+  candidateDoctor?: string,
+  doctorIdentifiers: Array<string | undefined> = []
+): boolean {
+  const doc = normalizeStr(candidateDoctor);
+  if (!doc) return false;
+  const targets = doctorIdentifiers.map(normalizeStr).filter(Boolean);
+  if (targets.length === 0) return false;
+  return targets.some((t) => doc === t || doc.includes(t) || t.includes(doc));
+}
+
 function safeParseArray<T>(key: string, fallback: T[] = []): T[] {
   try {
     const raw = localStorage.getItem(key);
@@ -205,7 +220,6 @@ export function setAssignedDoctorForPatient(
     assignedDoctor: cleanDoctor,
   });
 
-  // Cập nhật luôn bác sĩ phụ trách trên các cảnh báo/yêu cầu đang PENDING của bệnh nhân này
   const currentAlerts = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
   const updatedAlerts = currentAlerts.map((item) => {
     if (
@@ -232,16 +246,19 @@ export function setAssignedDoctorForPatient(
   notifyStorageUpdated();
 }
 
-export function getAlertsForDoctor(doctorName?: string): SharedAlertItem[] {
+export function getAlertsForDoctor(
+  doctorName?: string,
+  extraIdentifiers: Array<string | undefined> = []
+): SharedAlertItem[] {
   const all = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
-  if (!doctorName || !doctorName.trim()) return all;
-  const target = doctorName.trim().toLowerCase();
+  const identifiers = [doctorName, ...extraIdentifiers].filter(
+    (v): v is string => Boolean(v && v.trim())
+  );
+  if (identifiers.length === 0) return all;
 
   return all.filter((item) => {
-    const doc = (item.assigned_doctor || getAssignedDoctorForPatient(item.patient_code))
-      .trim()
-      .toLowerCase();
-    return doc === target;
+    const doc = item.assigned_doctor || getAssignedDoctorForPatient(item.patient_code);
+    return matchesDoctorIdentifier(doc, identifiers);
   });
 }
 
@@ -382,7 +399,6 @@ export function pushAppointmentToDoctorStorage(
     createdAt,
   };
 
-  // 1. Lưu danh sách lịch hẹn chung (5.1)
   const currentAppts = safeParseArray<AppointmentItem>(STORAGE_KEYS.APPOINTMENTS, []);
   const apptIndex = currentAppts.findIndex((a) => a.id === apptWithTime.id);
   const nextAppts =
@@ -391,7 +407,6 @@ export function pushAppointmentToDoctorStorage(
       : [apptWithTime, ...currentAppts];
   safeWriteJSON(STORAGE_KEYS.APPOINTMENTS, nextAppts);
 
-  // 2. Đảm bảo bệnh nhân có hồ sơ trong danh sách bệnh nhân suy tim
   upsertPatientFromPortal({
     patientCode: apptWithTime.patientCode,
     patientName: apptWithTime.patientName,
@@ -400,7 +415,6 @@ export function pushAppointmentToDoctorStorage(
     visitStatus: 'Chờ khám',
   });
 
-  // 3. Tạo thông báo/yêu cầu lịch khám gửi sang hàng đợi Bác sĩ (cadiocare_shared_alerts)
   const currentAlerts = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
   const alertId = `APT-ALT-${apptWithTime.id}`;
   const appointmentAlert: SharedAlertItem = {
@@ -423,7 +437,6 @@ export function pushAppointmentToDoctorStorage(
   );
   safeWriteJSON(STORAGE_KEYS.ALERTS, [appointmentAlert, ...filteredAlerts]);
 
-  // 4. Ghi Nhật ký hoạt động (5.1)
   appendAuditLog({
     actor: actorLabel,
     role: 'PATIENT',
@@ -553,12 +566,10 @@ export function pushVitalAndAlertToStorage(
 ) {
   const assignedDoctor = getAssignedDoctorForPatient(submission.patientCode);
 
-  // 1. Lưu lịch sử sinh hiệu theo đúng patientCode (BPC 5.1)
   const currentVitals = safeParseArray<PatientVitalSubmission>(STORAGE_KEYS.VITALS, []);
   const nextVitals = [submission, ...currentVitals].slice(0, MAX_VITALS_RECORDS);
   safeWriteJSON(STORAGE_KEYS.VITALS, nextVitals);
 
-  // 2. Tạo/cập nhật hồ sơ bệnh nhân trong danh sách bệnh nhân suy tim của Bác sĩ
   upsertPatientFromPortal({
     patientCode: submission.patientCode,
     patientName: submission.patientName,
@@ -578,7 +589,6 @@ export function pushVitalAndAlertToStorage(
     visitStatus: 'Chờ khám',
   });
 
-  // 3. Nếu có cảnh báo -> đẩy vào kho cảnh báo chung cho Bác sĩ
   if (submission.alertType !== 'NONE') {
     const currentAlerts = safeParseArray<SharedAlertItem>(STORAGE_KEYS.ALERTS, []);
     const newAlert: SharedAlertItem = {
@@ -597,7 +607,6 @@ export function pushVitalAndAlertToStorage(
     safeWriteJSON(STORAGE_KEYS.ALERTS, [newAlert, ...currentAlerts]);
   }
 
-  // 4. Ghi vào Nhật ký hoạt động
   appendAuditLog({
     actor: actorLabel,
     role: 'PATIENT',
