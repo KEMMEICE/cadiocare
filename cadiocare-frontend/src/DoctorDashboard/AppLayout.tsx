@@ -17,7 +17,7 @@ import {
   UserCheck,
   Heart,
   ExternalLink,
-  FileText
+  FileText,
 } from 'lucide-react';
 
 // Import chính xác các phân hệ chức năng
@@ -70,38 +70,48 @@ interface ActiveDoctorSessionInfo {
   department: string;
 }
 
+export interface AppLayoutProps {
+  onLogout?: () => void;
+}
+
 const MEDICAL_TEMPLATES_STORAGE_KEY = 'cadiocare_medical_templates';
 const CURRENT_USER_STORAGE_KEY = 'cadiocare_current_user';
 
 function resolveCurrentDoctorInfo(): ActiveDoctorSessionInfo {
   try {
-    const rawUser = localStorage.getItem(CURRENT_USER_STORAGE_KEY);
+    const rawUser =
+      sessionStorage.getItem(CURRENT_USER_STORAGE_KEY) ||
+      localStorage.getItem(CURRENT_USER_STORAGE_KEY);
     const parsedUser = rawUser ? JSON.parse(rawUser) : null;
 
-    const username =
-      String(parsedUser?.username || localStorage.getItem('username') || '').trim();
-    const fullName =
-      String(
-        parsedUser?.fullName ||
-          parsedUser?.full_name ||
-          localStorage.getItem('full_name') ||
-          username ||
-          'Bác sĩ điều trị'
-      ).trim();
-    const staffCode =
-      String(
-        parsedUser?.staffCode ||
-          parsedUser?.employeeCode ||
-          parsedUser?.doctorCode ||
-          localStorage.getItem('doctor_code') ||
-          (username ? `BS-${username.slice(0, 6).toUpperCase()}` : 'BS-NEW')
-      ).trim();
-    const department =
-      String(
-        parsedUser?.department ||
-          localStorage.getItem('department') ||
-          'Khoa Tim mạch'
-      ).trim();
+    const username = String(
+      parsedUser?.username ||
+        sessionStorage.getItem('username') ||
+        localStorage.getItem('username') ||
+        ''
+    ).trim();
+    const fullName = String(
+      parsedUser?.fullName ||
+        parsedUser?.full_name ||
+        sessionStorage.getItem('full_name') ||
+        localStorage.getItem('full_name') ||
+        username ||
+        'Bác sĩ điều trị'
+    ).trim();
+    const staffCode = String(
+      parsedUser?.staffCode ||
+        parsedUser?.employeeCode ||
+        parsedUser?.doctorCode ||
+        sessionStorage.getItem('doctor_code') ||
+        localStorage.getItem('doctor_code') ||
+        (username ? `BS-${username.slice(0, 6).toUpperCase()}` : 'BS-NEW')
+    ).trim();
+    const department = String(
+      parsedUser?.department ||
+        sessionStorage.getItem('department') ||
+        localStorage.getItem('department') ||
+        'Khoa Tim mạch'
+    ).trim();
 
     return {
       username,
@@ -110,7 +120,9 @@ function resolveCurrentDoctorInfo(): ActiveDoctorSessionInfo {
       department: department || 'Khoa Tim mạch',
     };
   } catch {
-    const fallbackUser = String(localStorage.getItem('username') || '').trim();
+    const fallbackUser = String(
+      sessionStorage.getItem('username') || localStorage.getItem('username') || ''
+    ).trim();
     return {
       username: fallbackUser,
       fullName: fallbackUser || 'Bác sĩ điều trị',
@@ -129,10 +141,38 @@ const FALLBACK_ACTIVE_TEMPLATES: AdminMedicalTemplate[] = [
     status: 'Đang áp dụng',
     targetGroup: 'Bệnh nhân suy tim ngoại trú & người cao tuổi',
     fields: [
-      { id: 'f1', label: 'Phân suất tống máu thất trái (LVEF)', keyName: 'lvef_percent', type: 'number', required: true, unit: '%' },
-      { id: 'f2', label: 'Phân độ chức năng NYHA', keyName: 'nyha_class', type: 'select', required: true, options: ['NYHA I', 'NYHA II', 'NYHA III', 'NYHA IV'] },
-      { id: 'f3', label: 'Huyết áp tư thế (Nằm/Ngồi -> Đứng)', keyName: 'orthostatic_bp', type: 'text', required: false, unit: 'mmHg' },
-      { id: 'f5', label: 'Đánh giá hội chứng Frailty', keyName: 'frailty_status', type: 'select', required: false, options: ['Không Frailty', 'Tiền Frailty', 'Frailty mức độ vừa', 'Frailty nặng'] },
+      {
+        id: 'f1',
+        label: 'Phân suất tống máu thất trái (LVEF)',
+        keyName: 'lvef_percent',
+        type: 'number',
+        required: true,
+        unit: '%',
+      },
+      {
+        id: 'f2',
+        label: 'Phân độ chức năng NYHA',
+        keyName: 'nyha_class',
+        type: 'select',
+        required: true,
+        options: ['NYHA I', 'NYHA II', 'NYHA III', 'NYHA IV'],
+      },
+      {
+        id: 'f3',
+        label: 'Huyết áp tư thế (Nằm/Ngồi -> Đứng)',
+        keyName: 'orthostatic_bp',
+        type: 'text',
+        required: false,
+        unit: 'mmHg',
+      },
+      {
+        id: 'f5',
+        label: 'Đánh giá hội chứng Frailty',
+        keyName: 'frailty_status',
+        type: 'select',
+        required: false,
+        options: ['Không Frailty', 'Tiền Frailty', 'Frailty mức độ vừa', 'Frailty nặng'],
+      },
     ],
   },
 ];
@@ -155,8 +195,11 @@ function DoctorVisitDetailView({
   const [validationError, setValidationError] = useState<string | null>(null);
 
   // State đồng bộ mẫu bệnh án từ Admin (6.3)
-  const [activeTemplates, setActiveTemplates] = useState<AdminMedicalTemplate[]>(FALLBACK_ACTIVE_TEMPLATES);
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(FALLBACK_ACTIVE_TEMPLATES[0].id);
+  const [activeTemplates, setActiveTemplates] =
+    useState<AdminMedicalTemplate[]>(FALLBACK_ACTIVE_TEMPLATES);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
+    FALLBACK_ACTIVE_TEMPLATES[0].id
+  );
   const [templateValues, setTemplateValues] = useState<Record<string, string | string[]>>({});
 
   const loadActiveTemplates = useCallback(() => {
@@ -263,7 +306,9 @@ function DoctorVisitDetailView({
 
     const trimmed = clinicalNote.trim();
     if (!trimmed) {
-      setValidationError('Vui lòng nhập nhận định lâm sàng, đánh giá triệu chứng & chỉ định xử trí.');
+      setValidationError(
+        'Vui lòng nhập nhận định lâm sàng, đánh giá triệu chứng & chỉ định xử trí.'
+      );
       return;
     }
 
@@ -304,7 +349,9 @@ function DoctorVisitDetailView({
       ? `[${currentTemplate.name} - ${currentTemplate.code} ${currentTemplate.version}]`
       : '';
 
-    const fullSummary = `${templateHeader}${filledFieldsText ? ` (${filledFieldsText})` : ''} ${trimmed}`.trim();
+    const fullSummary = `${templateHeader}${
+      filledFieldsText ? ` (${filledFieldsText})` : ''
+    } ${trimmed}`.trim();
 
     // 1. Lưu kết quả/ghi nhận lượt khám vào kho chung (Tab 5.2)
     try {
@@ -319,7 +366,10 @@ function DoctorVisitDetailView({
         conclusion: fullSummary,
         doctorNote: `Bác sĩ phụ trách: ${doctorName}`,
       };
-      localStorage.setItem(STORAGE_KEYS.PUBLISHED_RESULTS, JSON.stringify([newRecord, ...currentRes]));
+      localStorage.setItem(
+        STORAGE_KEYS.PUBLISHED_RESULTS,
+        JSON.stringify([newRecord, ...currentRes])
+      );
     } catch (err) {
       console.error('Lỗi lưu ghi nhận lượt khám:', err);
     }
@@ -346,7 +396,9 @@ function DoctorVisitDetailView({
     setTemplateValues({});
     setValidationError(null);
     setStatusMessage(
-      `Đã lưu nhận định khám${currentTemplate ? ` theo "${currentTemplate.name}"` : ''}, gửi phản hồi tới bệnh nhân và đồng bộ Nhật ký.`
+      `Đã lưu nhận định khám${
+        currentTemplate ? ` theo "${currentTemplate.name}"` : ''
+      }, gửi phản hồi tới bệnh nhân và đồng bộ Nhật ký.`
     );
   };
 
@@ -455,7 +507,11 @@ function DoctorVisitDetailView({
                           className="inline-flex items-center space-x-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700 cursor-pointer"
                         >
                           <UserCheck className="h-3.5 w-3.5" />
-                          <span>{isMedConfirmed ? 'Xác nhận đã ghi nhận' : 'Đã nhận / Xử lý cảnh báo'}</span>
+                          <span>
+                            {isMedConfirmed
+                              ? 'Xác nhận đã ghi nhận'
+                              : 'Đã nhận / Xử lý cảnh báo'}
+                          </span>
                         </button>
                       ) : (
                         <div className="text-[11px] font-medium text-emerald-700">
@@ -498,10 +554,13 @@ function DoctorVisitDetailView({
                       <span>Phù mức {v.edemaLevel}/5</span>
                     </div>
                     <div className="font-bold text-slate-900">
-                      Cân nặng: {v.weightKg} kg • HA: {v.systolicBp}/{v.diastolicBp} mmHg • Mạch: {v.heartRate} bpm
+                      Cân nặng: {v.weightKg} kg • HA: {v.systolicBp}/{v.diastolicBp} mmHg • Mạch:{' '}
+                      {v.heartRate} bpm
                     </div>
                     {v.symptoms.length > 0 && (
-                      <div className="text-slate-600">Triệu chứng: {v.symptoms.join(', ')}</div>
+                      <div className="text-slate-600">
+                        Triệu chứng: {v.symptoms.join(', ')}
+                      </div>
                     )}
                   </div>
                 ))}
@@ -567,7 +626,9 @@ function DoctorVisitDetailView({
                         {field.required ? (
                           <span className="text-rose-500 font-bold ml-0.5">*</span>
                         ) : (
-                          <span className="ml-1 font-normal text-slate-400">(không bắt buộc)</span>
+                          <span className="ml-1 font-normal text-slate-400">
+                            (không bắt buộc)
+                          </span>
                         )}
                         {field.unit && (
                           <span className="ml-1 text-[10px] font-normal text-slate-400">
@@ -640,7 +701,8 @@ function DoctorVisitDetailView({
 
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1.5">
-              Nhận định lâm sàng, đánh giá triệu chứng & chỉ định xử trí <span className="text-rose-500">*</span>
+              Nhận định lâm sàng, đánh giá triệu chứng & chỉ định xử trí{' '}
+              <span className="text-rose-500">*</span>
             </label>
             <textarea
               rows={4}
@@ -672,7 +734,7 @@ function DoctorVisitDetailView({
   );
 }
 
-export default function AppLayout() {
+export default function AppLayout({ onLogout }: AppLayoutProps) {
   const [doctorInfo, setDoctorInfo] = useState<ActiveDoctorSessionInfo>(() =>
     resolveCurrentDoctorInfo()
   );
@@ -687,15 +749,15 @@ export default function AppLayout() {
   const [sharedAlerts, setSharedAlerts] = useState<SharedAlertItem[]>([]);
   const bellRef = useRef<HTMLDivElement>(null);
 
-  const loadSharedAlerts = () => {
+  const loadSharedAlerts = useCallback(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.ALERTS);
       const parsed: SharedAlertItem[] = raw ? JSON.parse(raw) : [];
-      setSharedAlerts(parsed);
+      setSharedAlerts(Array.isArray(parsed) ? parsed : []);
     } catch (err) {
       console.error('Lỗi đọc cảnh báo trên chuông:', err);
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadSharedAlerts();
@@ -712,7 +774,7 @@ export default function AppLayout() {
       window.removeEventListener('cadiocare-storage-updated', handleSync);
       window.removeEventListener('storage', handleSync);
     };
-  }, []);
+  }, [loadSharedAlerts]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -730,14 +792,14 @@ export default function AppLayout() {
       name: 'Quản lý hồ sơ bệnh án & lượt khám',
       numberTag: '01',
       icon: Users,
-      description: 'Tiếp đón, tra cứu hồ sơ và theo dõi lâm sàng'
+      description: 'Tiếp đón, tra cứu hồ sơ và theo dõi lâm sàng',
     },
     {
       id: 'integration',
       name: 'Tích hợp và tiền xử lý dữ liệu',
       numberTag: '02',
       icon: Database,
-      description: 'ETL Pipeline, đồng bộ HIS/EMR, LIS, PACS'
+      description: 'ETL Pipeline, đồng bộ HIS/EMR, LIS, PACS',
     },
   ];
 
@@ -747,16 +809,26 @@ export default function AppLayout() {
     setBellOpen(false);
   };
 
+  const handleAcknowledgeBellAlert = (alertId: string) => {
+    acknowledgeAlertInStorage(alertId, doctorName);
+    loadSharedAlerts();
+  };
+
   const handleLogoutSystem = () => {
-    // Chỉ xóa thông tin phiên đăng nhập, giữ nguyên dữ liệu lịch sử, nhật ký & lịch hẹn
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('user_role');
-    localStorage.removeItem('username');
-    localStorage.removeItem('patient_code');
-    localStorage.removeItem('full_name');
-    localStorage.removeItem('doctor_code');
-    localStorage.removeItem('department');
-    localStorage.removeItem(CURRENT_USER_STORAGE_KEY);
+    // Chỉ xóa thông tin phiên, giữ nguyên dữ liệu lịch sử, nhật ký & lịch hẹn
+    sessionStorage.removeItem('access_token');
+    sessionStorage.removeItem('user_role');
+    sessionStorage.removeItem('username');
+    sessionStorage.removeItem('patient_code');
+    sessionStorage.removeItem('full_name');
+    sessionStorage.removeItem('doctor_code');
+    sessionStorage.removeItem('department');
+    sessionStorage.removeItem(CURRENT_USER_STORAGE_KEY);
+
+    if (onLogout) {
+      onLogout();
+      return;
+    }
     window.location.reload();
   };
 
@@ -765,7 +837,6 @@ export default function AppLayout() {
 
   return (
     <div className="flex h-screen bg-slate-100 font-sans text-slate-800 overflow-hidden">
-
       {/* 1. SIDEBAR BÊN TRÁI */}
       {sidebarOpen && (
         <div
@@ -774,11 +845,13 @@ export default function AppLayout() {
         />
       )}
 
-      <aside className={`
+      <aside
+        className={`
         fixed inset-y-0 left-0 z-50 flex w-72 flex-col bg-slate-900 text-slate-100 shadow-xl
         transition-transform duration-300 ease-in-out lg:static lg:translate-x-0
         ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}
-      `}>
+      `}
+      >
         {/* Sidebar Header */}
         <div className="flex h-20 items-center justify-between px-6 border-b border-slate-800 bg-slate-950/50">
           <div className="flex items-center space-x-3">
@@ -786,11 +859,16 @@ export default function AppLayout() {
               <HeartPulse className="h-6 w-6 animate-pulse" />
             </div>
             <div>
-              <span className="text-base font-bold tracking-wider text-white block leading-tight">CADIOCARE</span>
-              <span className="text-[11px] text-slate-400 font-medium">BV Hữu Nghị • Quản lý Suy tim</span>
+              <span className="text-base font-bold tracking-wider text-white block leading-tight">
+                CADIOCARE
+              </span>
+              <span className="text-[11px] text-slate-400 font-medium">
+                BV Hữu Nghị • Quản lý Suy tim
+              </span>
             </div>
           </div>
           <button
+            type="button"
             onClick={() => setSidebarOpen(false)}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 lg:hidden"
           >
@@ -814,13 +892,16 @@ export default function AppLayout() {
 
         {/* Menu Điều hướng */}
         <nav className="flex-1 space-y-3 px-4 py-2 overflow-y-auto">
-          <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">Phân hệ chuyên môn</p>
+          <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+            Phân hệ chuyên môn
+          </p>
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
             return (
               <button
                 key={item.id}
+                type="button"
                 onClick={() => {
                   setActiveTab(item.id);
                   setSelectedVisitPatientCode(null);
@@ -828,26 +909,38 @@ export default function AppLayout() {
                 }}
                 className={`
                   group flex w-full items-center space-x-3 rounded-2xl px-4 py-3.5 text-left transition-all cursor-pointer
-                  ${isActive
-                    ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30 font-semibold'
-                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'}
+                  ${
+                    isActive
+                      ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30 font-semibold'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }
                 `}
               >
-                <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors ${
-                  isActive ? 'bg-white/20 text-white' : 'bg-slate-800 text-blue-400 group-hover:bg-slate-700'
-                }`}>
+                <div
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                    isActive
+                      ? 'bg-white/20 text-white'
+                      : 'bg-slate-800 text-blue-400 group-hover:bg-slate-700'
+                  }`}
+                >
                   <Icon className="h-5 w-5" />
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between">
                     <span className="text-xs leading-snug font-bold truncate">{item.name}</span>
-                    <span className={`ml-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded font-bold ${
-                      isActive ? 'bg-blue-700 text-white' : 'bg-slate-800 text-slate-400'
-                    }`}>
+                    <span
+                      className={`ml-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded font-bold ${
+                        isActive ? 'bg-blue-700 text-white' : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
                       {item.numberTag}
                     </span>
                   </div>
-                  <div className={`text-[10px] mt-1 truncate ${isActive ? 'text-blue-100' : 'text-slate-500'}`}>
+                  <div
+                    className={`text-[10px] mt-1 truncate ${
+                      isActive ? 'text-blue-100' : 'text-slate-500'
+                    }`}
+                  >
                     {item.description}
                   </div>
                 </div>
@@ -856,7 +949,7 @@ export default function AppLayout() {
           })}
         </nav>
 
-        {/* Bổ sung Widget Nhắc nhở / Hỗ trợ lâm sàng ở khoảng trống dưới Sidebar */}
+        {/* Widget AI-CDSS */}
         <div className="mx-4 mb-4 rounded-2xl bg-gradient-to-br from-blue-950/60 to-slate-900 p-4 border border-blue-900/40 text-xs space-y-2">
           <div className="flex items-center space-x-2 text-blue-400 font-bold">
             <Stethoscope className="h-4 w-4" />
@@ -870,19 +963,23 @@ export default function AppLayout() {
         {/* Sidebar Footer */}
         <div className="border-t border-slate-800 p-4 bg-slate-950/60 text-xs text-slate-400">
           <div className="flex justify-between items-center">
-            <span>Khoa: <strong className="text-slate-200">{doctorInfo.department}</strong></span>
-            <span className="text-[10px] bg-blue-950 text-blue-400 px-2 py-0.5 rounded-full font-bold border border-blue-900">Trực chính</span>
+            <span>
+              Khoa: <strong className="text-slate-200">{doctorInfo.department}</strong>
+            </span>
+            <span className="text-[10px] bg-blue-950 text-blue-400 px-2 py-0.5 rounded-full font-bold border border-blue-900">
+              Trực chính
+            </span>
           </div>
         </div>
       </aside>
 
       {/* 2. KHU VỰC CHÍNH BÊN PHẢI (TOPBAR + MAIN CONTENT) */}
       <div className="flex flex-1 flex-col overflow-hidden">
-
         {/* Topbar */}
         <header className="flex h-20 items-center justify-between border-b border-slate-200 bg-white px-6 shadow-sm z-30">
           <div className="flex items-center space-x-4">
             <button
+              type="button"
               onClick={() => setSidebarOpen(true)}
               className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden cursor-pointer"
             >
@@ -890,8 +987,12 @@ export default function AppLayout() {
             </button>
 
             <div>
-              <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Hệ thống Quản lý Suy tim</span>
-              <h2 className="text-sm font-bold text-slate-800">Bệnh viện Hữu Nghị • Phòng khám Chuyên khoa</h2>
+              <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block">
+                Hệ thống Quản lý Suy tim
+              </span>
+              <h2 className="text-sm font-bold text-slate-800">
+                Bệnh viện Hữu Nghị • Phòng khám Chuyên khoa
+              </h2>
             </div>
           </div>
 
@@ -1003,7 +1104,7 @@ export default function AppLayout() {
                               {isPending ? (
                                 <button
                                   type="button"
-                                  onClick={() => acknowledgeAlertInStorage(alt.id, doctorName)}
+                                  onClick={() => handleAcknowledgeBellAlert(alt.id)}
                                   className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-blue-700 cursor-pointer"
                                 >
                                   <UserCheck className="h-3 w-3" />
@@ -1072,8 +1173,8 @@ export default function AppLayout() {
 
         {/* 3. VÙNG RENDER NỘI DUNG */}
         <main className="flex-1 overflow-y-auto p-6 md:p-8 bg-slate-50">
-          {activeTab === 'reception' && (
-            selectedVisitPatientCode ? (
+          {activeTab === 'reception' &&
+            (selectedVisitPatientCode ? (
               <DoctorVisitDetailView
                 patientCode={selectedVisitPatientCode}
                 doctorName={doctorName}
@@ -1081,14 +1182,10 @@ export default function AppLayout() {
               />
             ) : (
               <PatientRecordManagement onOpenDoctorDashboard={handleOpenDoctorDashboard} />
-            )
-          )}
+            ))}
 
-          {activeTab === 'integration' && (
-            <HospitalDataIntegration />
-          )}
+          {activeTab === 'integration' && <HospitalDataIntegration />}
         </main>
-
       </div>
     </div>
   );

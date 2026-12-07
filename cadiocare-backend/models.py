@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text
 from datetime import datetime
 from database import Base
 
@@ -50,4 +50,20 @@ class Appointment(Base):
     time_slot = Column(String(50), nullable=False)          # VD: 09:00 - 09:30
     reason = Column(String(255), nullable=True)
     status = Column(String(30), default="Chờ xác nhận")     # Chờ xác nhận, Đã xác nhận, Đã hủy
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class MedicalTemplate(Base):
+    __tablename__ = "medical_templates"
+
+    id = Column(Integer, primary_key=True, index=True)
+    template_key = Column(String(80), unique=True, index=True, nullable=False)
+    code = Column(String(60), index=True, nullable=False)
+    name = Column(String(200), nullable=False)
+    version = Column(String(30), default="v1.0")
+    updated_label = Column(String(40), nullable=True)
+    status = Column(String(30), default="Đang áp dụng")  # Đang áp dụng, Bản nháp, Lưu trữ
+    target_group = Column(String(200), nullable=True)
+    ai_models_json = Column(Text, nullable=True)
+    fields_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)

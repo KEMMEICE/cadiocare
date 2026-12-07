@@ -48,6 +48,7 @@ function resolveUniquePatientCode(username: string, explicitPatientCode?: string
     if (normalizedUser) {
       localStorage.setItem(`cadiocare_user_patient_code_${normalizedUser}`, cleanExplicit);
     }
+    sessionStorage.setItem('patient_code', cleanExplicit);
     return cleanExplicit;
   }
 
@@ -79,11 +80,16 @@ function resolveUniquePatientCode(username: string, explicitPatientCode?: string
     }
   } catch {}
 
-  const sessionCode = (localStorage.getItem('patient_code') || '').trim();
+  const sessionCode = (
+    sessionStorage.getItem('patient_code') ||
+    localStorage.getItem('patient_code') ||
+    ''
+  ).trim();
   if (sessionCode && sessionCode.toUpperCase() !== 'BN-2026-0891') {
     if (normalizedUser) {
       localStorage.setItem(`cadiocare_user_patient_code_${normalizedUser}`, sessionCode);
     }
+    sessionStorage.setItem('patient_code', sessionCode);
     return sessionCode;
   }
 
@@ -92,7 +98,7 @@ function resolveUniquePatientCode(username: string, explicitPatientCode?: string
   if (normalizedUser) {
     localStorage.setItem(`cadiocare_user_patient_code_${normalizedUser}`, generatedCode);
   }
-  localStorage.setItem('patient_code', generatedCode);
+  sessionStorage.setItem('patient_code', generatedCode);
   return generatedCode;
 }
 
@@ -205,10 +211,10 @@ export default function PatientPortal({
       onLogout();
       return;
     }
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('user_role');
-    localStorage.removeItem('username');
-    localStorage.removeItem('patient_code');
+    sessionStorage.removeItem('access_token');
+    sessionStorage.removeItem('user_role');
+    sessionStorage.removeItem('username');
+    sessionStorage.removeItem('patient_code');
     window.location.reload();
   };
 

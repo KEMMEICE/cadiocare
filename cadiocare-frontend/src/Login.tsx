@@ -171,7 +171,7 @@ function resolveDoctorCodeForAccount(managedUser: any | null, accountUsername: s
   }
 
   const mapKey = `cadiocare_user_doctor_code_${cleanUser}`;
-  const savedCode = localStorage.getItem(mapKey);
+  const savedCode = sessionStorage.getItem(mapKey) || localStorage.getItem(mapKey);
   if (savedCode && savedCode.trim()) {
     return savedCode.trim();
   }
@@ -183,14 +183,14 @@ function resolveDoctorCodeForAccount(managedUser: any | null, accountUsername: s
 }
 
 function clearSessionStorage() {
-  localStorage.removeItem('access_token');
-  localStorage.removeItem('user_role');
-  localStorage.removeItem('username');
-  localStorage.removeItem('patient_code');
-  localStorage.removeItem('full_name');
-  localStorage.removeItem('doctor_code');
-  localStorage.removeItem('department');
-  localStorage.removeItem(CURRENT_USER_STORAGE_KEY);
+  sessionStorage.removeItem('access_token');
+  sessionStorage.removeItem('user_role');
+  sessionStorage.removeItem('username');
+  sessionStorage.removeItem('patient_code');
+  sessionStorage.removeItem('full_name');
+  sessionStorage.removeItem('doctor_code');
+  sessionStorage.removeItem('department');
+  sessionStorage.removeItem(CURRENT_USER_STORAGE_KEY);
 }
 
 export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps) {
@@ -235,11 +235,11 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
         ? 'Phòng Quản trị Hệ thống'
         : 'Điều trị ngoại trú Suy tim');
 
-    localStorage.setItem('access_token', token);
-    localStorage.setItem('user_role', finalRole);
-    localStorage.setItem('username', accountUsername);
-    localStorage.setItem('full_name', resolvedFullName);
-    localStorage.setItem('department', resolvedDepartment);
+    sessionStorage.setItem('access_token', token);
+    sessionStorage.setItem('user_role', finalRole);
+    sessionStorage.setItem('username', accountUsername);
+    sessionStorage.setItem('full_name', resolvedFullName);
+    sessionStorage.setItem('department', resolvedDepartment);
 
     let resolvedPatientCode: string | undefined;
     let resolvedDoctorCode: string | undefined;
@@ -250,7 +250,7 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
       )
         .trim()
         .toUpperCase();
-      localStorage.setItem('patient_code', resolvedPatientCode);
+      sessionStorage.setItem('patient_code', resolvedPatientCode);
       localStorage.setItem(
         `cadiocare_user_patient_code_${accountUsername.trim().toLowerCase()}`,
         resolvedPatientCode
@@ -258,7 +258,7 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
     } else if (finalRole === 'DOCTOR') {
       resolvedDoctorCode =
         extraUserInfo?.staffCode || resolveDoctorCodeForAccount(managedUser, accountUsername);
-      localStorage.setItem('doctor_code', resolvedDoctorCode);
+      sessionStorage.setItem('doctor_code', resolvedDoctorCode);
     }
 
     const sessionUser = {
@@ -272,7 +272,7 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
       staffCode: resolvedDoctorCode,
     };
 
-    localStorage.setItem(CURRENT_USER_STORAGE_KEY, JSON.stringify(sessionUser));
+    sessionStorage.setItem(CURRENT_USER_STORAGE_KEY, JSON.stringify(sessionUser));
     emitStorageUpdated();
 
     onLoginSuccess(token, finalRole, accountUsername);
@@ -368,7 +368,11 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
         getPasswordOverride(trimmedUsername) ?? getPasswordOverride(effectiveCheckName);
       if (overriddenPass !== null && password === overriddenPass) {
         const finalUsername = managedUser?.username || trimmedUsername;
-        const finalRole = managedUser?.role || localStorage.getItem('user_role') || 'DOCTOR';
+        const finalRole =
+          managedUser?.role ||
+          sessionStorage.getItem('user_role') ||
+          localStorage.getItem('user_role') ||
+          'DOCTOR';
         completeAuthenticatedSession(
           `admin_reset_session_${Date.now()}`,
           finalRole,
@@ -414,7 +418,8 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }: LoginProps
           setLoading(false);
           return;
         }
-        const finalRole = localStorage.getItem('user_role') || 'DOCTOR';
+        const finalRole =
+          sessionStorage.getItem('user_role') || localStorage.getItem('user_role') || 'DOCTOR';
         completeAuthenticatedSession(
           `admin_reset_session_${Date.now()}`,
           finalRole,

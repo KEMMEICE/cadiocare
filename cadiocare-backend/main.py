@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
+import json
 from typing import Annotated, Any, Dict, List, Optional
+
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
@@ -14,7 +16,7 @@ from auth import (
     get_password_hash,
 )
 from database import engine, get_db
-from models import Appointment, Base, Patient, User
+from models import Appointment, Base, MedicalTemplate, Patient, User
 
 # Khởi tạo tự động các bảng trong Database khi chạy app
 Base.metadata.create_all(bind=engine)
@@ -63,14 +65,23 @@ def ensure_appointment_table() -> None:
         print(f"[APPOINTMENT TABLE WARNING] {exc}")
 
 
+def ensure_medical_template_table() -> None:
+    """Đảm bảo bảng medical_templates luôn tồn tại nếu chưa được tạo."""
+    try:
+        MedicalTemplate.__table__.create(bind=engine, checkfirst=True)
+    except Exception as exc:
+        print(f"[MEDICAL TEMPLATE TABLE WARNING] {exc}")
+
+
 ensure_user_columns()
 ensure_patient_table()
 ensure_appointment_table()
+ensure_medical_template_table()
 
 app = FastAPI(
     title="CADIOCARE Backend API",
     description="Hệ thống Quản lý & Giám sát Bệnh nhân Suy tim - Bệnh viện Hữu Nghị",
-    version="2.7.0",
+    version="2.7.2",
 )
 
 # Cấu hình CORS để cho phép Frontend (Vercel & Localhost) gọi API thành công tuyệt đối
@@ -152,6 +163,29 @@ def serialize_appointment(a: Appointment) -> Dict[str, Any]:
         "reason": a.reason,
         "status": a.status or "Chờ xác nhận",
         "created_at": a.created_at.isoformat() if a.created_at else None,
+    }
+
+
+def serialize_medical_template(tpl: MedicalTemplate) -> Dict[str, Any]:
+    try:
+        fields = json.loads(tpl.fields_json) if tpl.fields_json else []
+    except Exception:
+        fields = []
+    try:
+        ai_models = json.loads(tpl.ai_models_json) if tpl.ai_models_json else []
+    except Exception:
+        ai_models = []
+
+    return {
+        "id": tpl.template_key or str(tpl.id),
+        "code": tpl.code,
+        "name": tpl.name,
+        "version": tpl.version or "v1.0",
+        "updated": tpl.updated_label or datetime.now().strftime("%d/%m/%Y"),
+        "status": tpl.status or "Đang áp dụng",
+        "targetGroup": tpl.target_group,
+        "aiModelsLinked": ai_models,
+        "fields": fields,
     }
 
 
@@ -306,7 +340,11 @@ def approve_user_account(payload: ApproveUserPayload, db: Session = Depends(get_
         db.refresh(existing)
         target_user = existing
     else:
-        raw_pass = payload.password if (payload.password and len(payload.password) >= 6) else "Cadiocare@2026"
+        raw_pass = (
+            payload.password
+            if (payload.password and len(payload.password) >= 6)
+            else "Cadiocare@2026"
+        )
         new_user = User(
             username=clean_username,
             email=final_email,
@@ -689,6 +727,108 @@ def confirm_appointment(appointment_id: int, db: Session = Depends(get_db)):
         "message": "Đã xác nhận lịch hẹn.",
         "appointment": serialize_appointment(appt),
         "data": serialize_appointment(appt),
+    }
+
+
+# ============================================================================
+# MEDICAL TEMPLATE SYNC APIs (Đồng bộ mẫu bệnh án chuẩn giữa các trình duyệt)
+# ============================================================================
+
+class MedicalTemplatePayload(BaseModel):
+    id: Optional[str] = None
+    code: str
+    name: str
+    version: str = "v1.0"
+    updated: Optional[str] = None
+    status: str = "Đang áp dụng"
+    targetGroup: Optional[str] = None
+    aiModelsLinked: Optional[List[str]] = None
+    fields: Optional[List[Dict[str, Any]]] = None
+
+
+@app.get("/api/medical-templates", summary="Lấy danh sách mẫu bệnh án chuẩn từ database")
+def list_medical_templates(
+    status_filter: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    query = db.query(MedicalTemplate)
+    if status_filter and status_filter.strip():
+        query = query.filter(MedicalTemplate.status == status_filter.strip())
+    rows = query.order_by(MedicalTemplate.id.desc()).all()
+    items = [serialize_medical_template(r) for r in rows]
+    return {"status": "success", "templates": items, "data": items}
+
+
+@app.post(
+    "/api/medical-templates",
+    status_code=status.HTTP_201_CREATED,
+    summary="Tạo hoặc cập nhật mẫu bệnh án chuẩn trên database",
+)
+def upsert_medical_template(payload: MedicalTemplatePayload, db: Session = Depends(get_db)):
+    clean_code = payload.code.strip().upper()
+    clean_name = payload.name.strip()
+    if not clean_code or not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Thiếu mã mẫu hoặc tên mẫu bệnh án.",
+        )
+
+    existing = None
+    if payload.id:
+        existing = (
+            db.query(MedicalTemplate)
+            .filter(MedicalTemplate.template_key == payload.id.strip())
+            .first()
+        )
+    if not existing:
+        existing = (
+            db.query(MedicalTemplate)
+            .filter(func.upper(MedicalTemplate.code) == clean_code)
+            .first()
+        )
+
+    today_str = (payload.updated or datetime.now().strftime("%d/%m/%Y")).strip()
+    fields_str = json.dumps(payload.fields or [], ensure_ascii=False)
+    ai_str = json.dumps(payload.aiModelsLinked or [], ensure_ascii=False)
+
+    if existing:
+        existing.code = clean_code
+        existing.name = clean_name
+        existing.version = (payload.version or existing.version or "v1.0").strip()
+        existing.updated_label = today_str
+        existing.status = (payload.status or existing.status or "Đang áp dụng").strip()
+        if payload.targetGroup is not None:
+            existing.target_group = payload.targetGroup.strip()
+        existing.fields_json = fields_str
+        existing.ai_models_json = ai_str
+        db.commit()
+        db.refresh(existing)
+        target = existing
+    else:
+        target = MedicalTemplate(
+            template_key=(
+                payload.id
+                or f"tpl-{clean_code.lower()}-{int(datetime.now(timezone.utc).timestamp())}"
+            ).strip(),
+            code=clean_code,
+            name=clean_name,
+            version=(payload.version or "v1.0").strip(),
+            updated_label=today_str,
+            status=(payload.status or "Đang áp dụng").strip(),
+            target_group=(payload.targetGroup or "").strip() or None,
+            ai_models_json=ai_str,
+            fields_json=fields_str,
+        )
+        db.add(target)
+        db.commit()
+        db.refresh(target)
+
+    serialized = serialize_medical_template(target)
+    return {
+        "status": "success",
+        "message": f"Đã lưu mẫu bệnh án {target.code}.",
+        "template": serialized,
+        "data": serialized,
     }
 
 

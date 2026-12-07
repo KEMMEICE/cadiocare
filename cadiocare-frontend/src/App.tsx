@@ -20,10 +20,10 @@ export default function App() {
   const [patientCode, setPatientCode] = useState<string | null>(null);
 
   const syncSessionFromStorage = useCallback(() => {
-    const token = localStorage.getItem('access_token');
-    const role = localStorage.getItem('user_role');
-    const savedUsername = localStorage.getItem('username');
-    const savedPatientCode = normalizePatientCode(localStorage.getItem('patient_code'));
+    const token = sessionStorage.getItem('access_token');
+    const role = sessionStorage.getItem('user_role');
+    const savedUsername = sessionStorage.getItem('username');
+    const savedPatientCode = normalizePatientCode(sessionStorage.getItem('patient_code'));
 
     if (token && role) {
       setIsAuthenticated(true);
@@ -43,21 +43,21 @@ export default function App() {
     syncSessionFromStorage();
 
     window.addEventListener('cadiocare-storage-updated', syncSessionFromStorage);
-    window.addEventListener('storage', syncSessionFromStorage);
     return () => {
       window.removeEventListener('cadiocare-storage-updated', syncSessionFromStorage);
-      window.removeEventListener('storage', syncSessionFromStorage);
     };
   }, [syncSessionFromStorage]);
 
   const handleLoginSuccess = (token: string, role: string, loginUsername: string) => {
-    const latestPatientCode = normalizePatientCode(localStorage.getItem('patient_code'));
+    const latestPatientCode = normalizePatientCode(
+      sessionStorage.getItem('patient_code') || localStorage.getItem('patient_code')
+    );
 
-    localStorage.setItem('access_token', token);
-    localStorage.setItem('user_role', role);
-    localStorage.setItem('username', loginUsername);
+    sessionStorage.setItem('access_token', token);
+    sessionStorage.setItem('user_role', role);
+    sessionStorage.setItem('username', loginUsername);
     if (latestPatientCode) {
-      localStorage.setItem('patient_code', latestPatientCode);
+      sessionStorage.setItem('patient_code', latestPatientCode);
     }
 
     setUsername(loginUsername);
@@ -67,11 +67,11 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    // Chỉ xóa thông tin phiên đăng nhập, giữ nguyên toàn bộ dữ liệu nghiệp vụ cadiocare_*
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('user_role');
-    localStorage.removeItem('username');
-    localStorage.removeItem('patient_code');
+    // Chỉ xóa thông tin phiên đăng nhập của tab hiện tại, giữ nguyên toàn bộ dữ liệu nghiệp vụ cadiocare_*
+    sessionStorage.removeItem('access_token');
+    sessionStorage.removeItem('user_role');
+    sessionStorage.removeItem('username');
+    sessionStorage.removeItem('patient_code');
 
     setIsAuthenticated(false);
     setUserRole(null);
@@ -81,9 +81,9 @@ export default function App() {
 
   if (isAuthenticated) {
     const normalizedRole = userRole ? userRole.toUpperCase() : '';
-    const currentUsername = username || localStorage.getItem('username') || 'Bệnh nhân Ngoại trú';
+    const currentUsername = username || sessionStorage.getItem('username') || 'Bệnh nhân Ngoại trú';
     const currentPatientCode =
-      patientCode || normalizePatientCode(localStorage.getItem('patient_code')) || undefined;
+      patientCode || normalizePatientCode(sessionStorage.getItem('patient_code')) || undefined;
 
     return (
       <div className="App">

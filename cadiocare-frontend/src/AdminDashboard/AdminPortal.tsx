@@ -16,6 +16,7 @@ import {
   Activity,
   X,
   Sparkles,
+  RotateCcw,
 } from 'lucide-react';
 import {
   AuditLogEntry,
@@ -66,6 +67,17 @@ export interface MedicalTemplate {
   fields?: TemplateFieldItem[];
 }
 
+export interface RbacPermissionRow {
+  id: string;
+  module: string;
+  doctor: boolean;
+  doctorSelectable: boolean; // Chỉ 4 chức năng của Bác sĩ được phép tích chọn bật/tắt
+  nurse: boolean;
+  patient: boolean;
+  admin: boolean;
+  note: string;
+}
+
 interface BackupHistoryItem {
   id: string;
   fileName: string;
@@ -75,6 +87,7 @@ interface BackupHistoryItem {
 }
 
 export const MEDICAL_TEMPLATES_STORAGE_KEY = 'cadiocare_medical_templates';
+export const RBAC_PERMISSIONS_STORAGE_KEY = 'cadiocare_rbac_permissions_v2';
 const BACKUP_HISTORY_STORAGE_KEY = 'cadiocare_backup_history';
 
 const INITIAL_BACKUP_HISTORY: BackupHistoryItem[] = [
@@ -94,16 +107,110 @@ const INITIAL_BACKUP_HISTORY: BackupHistoryItem[] = [
   },
 ];
 
-// Ma trận phân quyền RBAC
-const RBAC_MATRIX = [
-  { module: 'Quản lý tài khoản & Phân quyền hệ thống', doctor: false, nurse: false, patient: false, admin: true, note: 'Chỉ Admin được thao tác' },
-  { module: 'Tra cứu & Xem hồ sơ bệnh án chi tiết', doctor: true, nurse: true, patient: false, admin: false, note: 'Nhân viên y tế và Bác sĩ' },
-  { module: 'Tiếp đón & Mở lượt khám ban đầu', doctor: true, nurse: true, patient: false, admin: false, note: 'Nghiệp vụ quầy tiếp tân và y bác sĩ' },
-  { module: 'Xem gợi ý chẩn đoán & phác đồ AI-CDSS', doctor: true, nurse: false, patient: false, admin: false, note: 'Chỉ bác sĩ chuyên khoa có thẩm quyền' },
-  { module: 'Phê duyệt / Ghi đè (Override) khuyến nghị AI', doctor: true, nurse: false, patient: false, admin: false, note: 'Bắt buộc lưu vết vào Audit Logs' },
-  { module: 'Nhập sinh hiệu hàng ngày tại nhà', doctor: false, nurse: false, patient: true, admin: false, note: 'Thao tác qua Mobile App' },
-  { module: 'Xem nhật ký kiểm toán hệ thống (Audit Logs)', doctor: false, nurse: false, patient: false, admin: true, note: 'Quản trị viên giám sát an toàn vận hành' },
+// Ma trận phân quyền RBAC:
+// - Quản trị viên (ADMIN) có đầy đủ tất cả các chức năng
+// - Bác sĩ (DOCTOR) chỉ có 4 chức năng được phép tích chọn để hoạt động
+const INITIAL_RBAC_MATRIX: RbacPermissionRow[] = [
+  {
+    id: 'rbac-user-mgmt',
+    module: 'Quản lý tài khoản & Phân quyền hệ thống',
+    doctor: false,
+    doctorSelectable: false,
+    nurse: false,
+    patient: false,
+    admin: true,
+    note: 'Chỉ Quản trị viên quản lý',
+  },
+  {
+    id: 'rbac-ehr-view',
+    module: 'Tra cứu & Xem hồ sơ bệnh án chi tiết',
+    doctor: true,
+    doctorSelectable: true,
+    nurse: true,
+    patient: false,
+    admin: true,
+    note: '1/4 chức năng tích chọn cho Bác sĩ',
+  },
+  {
+    id: 'rbac-visit-open',
+    module: 'Tiếp đón & Mở lượt khám ban đầu',
+    doctor: true,
+    doctorSelectable: true,
+    nurse: true,
+    patient: false,
+    admin: true,
+    note: '2/4 chức năng tích chọn cho Bác sĩ',
+  },
+  {
+    id: 'rbac-ai-view',
+    module: 'Xem gợi ý chẩn đoán & phác đồ AI-CDSS',
+    doctor: true,
+    doctorSelectable: true,
+    nurse: false,
+    patient: false,
+    admin: true,
+    note: '3/4 chức năng tích chọn cho Bác sĩ',
+  },
+  {
+    id: 'rbac-ai-override',
+    module: 'Phê duyệt / Ghi đè (Override) khuyến nghị AI',
+    doctor: true,
+    doctorSelectable: true,
+    nurse: false,
+    patient: false,
+    admin: true,
+    note: '4/4 chức năng tích chọn cho Bác sĩ',
+  },
+  {
+    id: 'rbac-home-vitals',
+    module: 'Nhập sinh hiệu hàng ngày tại nhà',
+    doctor: false,
+    doctorSelectable: false,
+    nurse: false,
+    patient: true,
+    admin: true,
+    note: 'Dành cho Bệnh nhân & Quản trị viên giám sát',
+  },
+  {
+    id: 'rbac-audit-logs',
+    module: 'Xem nhật ký kiểm toán hệ thống (Audit Logs)',
+    doctor: false,
+    doctorSelectable: false,
+    nurse: false,
+    patient: false,
+    admin: true,
+    note: 'Quản trị viên giám sát toàn bộ hệ thống',
+  },
 ];
+
+function normalizeRbacRows(rawList: unknown[]): RbacPermissionRow[] {
+  return INITIAL_RBAC_MATRIX.map((defRow) => {
+    const matched = Array.isArray(rawList)
+      ? (rawList.find(
+          (r) =>
+            r &&
+            typeof r === 'object' &&
+            ((r as RbacPermissionRow).id === defRow.id ||
+              (r as RbacPermissionRow).module === defRow.module)
+        ) as Partial<RbacPermissionRow> | undefined)
+      : undefined;
+
+    const doctorAllowed = defRow.doctorSelectable
+      ? typeof matched?.doctor === 'boolean'
+        ? matched.doctor
+        : defRow.doctor
+      : defRow.doctor;
+
+    return {
+      ...defRow,
+      doctor: doctorAllowed,
+      doctorSelectable: defRow.doctorSelectable,
+      nurse: typeof matched?.nurse === 'boolean' ? matched.nurse : defRow.nurse,
+      patient: typeof matched?.patient === 'boolean' ? matched.patient : defRow.patient,
+      admin: true,
+    };
+  });
+}
 
 // Danh sách mẫu bệnh án mặc định (Tiểu mục 6.3)
 const INITIAL_MEDICAL_TEMPLATES: MedicalTemplate[] = [
@@ -214,7 +321,7 @@ function readUserStatsFromStorage() {
     const rawResets = localStorage.getItem(STORAGE_PASSWORD_RESET_REQUESTS);
     const resets = rawResets ? JSON.parse(rawResets) : [];
     const pendingResetsCount = Array.isArray(resets)
-      ? resets.filter((r: any) => r.status === 'PENDING').length
+      ? resets.filter((r: { status?: string }) => r.status === 'PENDING').length
       : 0;
 
     return { total, active, pendingActionCount: pendingRegsCount + pendingResetsCount };
@@ -227,6 +334,28 @@ export default function AdminSystemDashboard() {
   const [activeTab, setActiveTab] = useState<'users' | 'rbac' | 'audit' | 'templates' | 'backup'>('users');
   const [userStats, setUserStats] = useState(() => readUserStatsFromStorage());
   const [storedLogs, setStoredLogs] = useState<AuditLogItem[]>([]);
+
+  // State 6.2 Phân quyền RBAC
+  const [rbacMatrix, setRbacMatrix] = useState<RbacPermissionRow[]>(() => {
+    try {
+      const saved = localStorage.getItem(RBAC_PERMISSIONS_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return normalizeRbacRows(parsed);
+        }
+      }
+    } catch (e) {
+      console.error('Lỗi đọc cấu hình RBAC:', e);
+    }
+    const seeded = normalizeRbacRows(INITIAL_RBAC_MATRIX);
+    try {
+      localStorage.setItem(RBAC_PERMISSIONS_STORAGE_KEY, JSON.stringify(seeded));
+    } catch {
+      // Bỏ qua nếu storage không khả dụng
+    }
+    return seeded;
+  });
 
   // State 6.5 Backup
   const [backupHistory, setBackupHistory] = useState<BackupHistoryItem[]>(() => {
@@ -314,6 +443,17 @@ export default function AdminSystemDashboard() {
     const handleStorageSync = () => {
       refreshUserStats();
       loadAuditLogsFromStorage();
+      try {
+        const savedRbac = localStorage.getItem(RBAC_PERMISSIONS_STORAGE_KEY);
+        if (savedRbac) {
+          const parsed = JSON.parse(savedRbac);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setRbacMatrix(normalizeRbacRows(parsed));
+          }
+        }
+      } catch {
+        // Bỏ qua lỗi đồng bộ storage
+      }
     };
 
     window.addEventListener('cadiocare-storage-updated', handleStorageSync);
@@ -326,17 +466,124 @@ export default function AdminSystemDashboard() {
 
   const logs = useMemo(() => storedLogs, [storedLogs]);
 
+  const selectableDoctorRows = useMemo(
+    () => rbacMatrix.filter((row) => row.doctorSelectable),
+    [rbacMatrix]
+  );
+
+  const enabledDoctorCount = useMemo(
+    () => selectableDoctorRows.filter((row) => row.doctor).length,
+    [selectableDoctorRows]
+  );
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
   };
 
   const handleLogout = () => {
-    // Chỉ xóa thông tin phiên đăng nhập, giữ nguyên dữ liệu lịch sử, nhật ký & lịch hẹn
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('user_role');
-    localStorage.removeItem('username');
+    sessionStorage.removeItem('access_token');
+    sessionStorage.removeItem('user_role');
+    sessionStorage.removeItem('username');
+    sessionStorage.removeItem('patient_code');
+    sessionStorage.removeItem('full_name');
+    sessionStorage.removeItem('doctor_code');
+    sessionStorage.removeItem('department');
+    sessionStorage.removeItem('cadiocare_current_user');
     window.location.reload();
+  };
+
+  // --- XỬ LÝ TÍCH CHỌN 4 CHỨC NĂNG CỦA BÁC SĨ (6.2) ---
+  const handleToggleDoctorPermission = (rowId: string) => {
+    const targetRow = rbacMatrix.find((r) => r.id === rowId);
+    if (!targetRow || !targetRow.doctorSelectable) return;
+
+    const nextDoctorAllowed = !targetRow.doctor;
+    const nextMatrix = normalizeRbacRows(
+      rbacMatrix.map((row) =>
+        row.id === rowId
+          ? { ...row, doctor: nextDoctorAllowed, admin: true }
+          : { ...row, admin: true }
+      )
+    );
+
+    setRbacMatrix(nextMatrix);
+    try {
+      localStorage.setItem(RBAC_PERMISSIONS_STORAGE_KEY, JSON.stringify(nextMatrix));
+    } catch (e) {
+      console.error('Lỗi lưu phân quyền RBAC:', e);
+    }
+
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.2',
+      action: nextDoctorAllowed
+        ? 'Cấp quyền chức năng cho Bác sĩ'
+        : 'Thu hồi quyền chức năng của Bác sĩ',
+      detail: `${targetRow.module} • Bác sĩ: ${nextDoctorAllowed ? 'Được phép' : 'Không được phép'}`,
+    });
+
+    notifyStorageUpdated();
+    showToast(
+      nextDoctorAllowed
+        ? `Đã CHO PHÉP Bác sĩ thực hiện: "${targetRow.module}"`
+        : `Đã TẮT quyền của Bác sĩ đối với: "${targetRow.module}"`
+    );
+  };
+
+  const handleSetSelectableDoctorPermissions = (allowed: boolean) => {
+    const nextMatrix = normalizeRbacRows(
+      rbacMatrix.map((row) =>
+        row.doctorSelectable
+          ? { ...row, doctor: allowed, admin: true }
+          : { ...row, admin: true }
+      )
+    );
+    setRbacMatrix(nextMatrix);
+    try {
+      localStorage.setItem(RBAC_PERMISSIONS_STORAGE_KEY, JSON.stringify(nextMatrix));
+    } catch (e) {
+      console.error('Lỗi lưu phân quyền RBAC:', e);
+    }
+
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.2',
+      action: allowed
+        ? 'Bật 4 chức năng có thể chọn cho Bác sĩ'
+        : 'Bỏ chọn 4 chức năng có thể chọn của Bác sĩ',
+      detail: 'Áp dụng trên 4 chức năng của Bác sĩ',
+    });
+
+    notifyStorageUpdated();
+    showToast(
+      allowed
+        ? 'Đã tích chọn đủ 4/4 chức năng cho Bác sĩ.'
+        : 'Đã bỏ chọn cả 4 chức năng của Bác sĩ.'
+    );
+  };
+
+  const handleResetRbacDefault = () => {
+    const resetMatrix = normalizeRbacRows(INITIAL_RBAC_MATRIX);
+    setRbacMatrix(resetMatrix);
+    try {
+      localStorage.setItem(RBAC_PERMISSIONS_STORAGE_KEY, JSON.stringify(resetMatrix));
+    } catch (e) {
+      console.error('Lỗi khôi phục RBAC mặc định:', e);
+    }
+
+    appendAuditLog({
+      actor: 'Kỹ sư Quản trị (Admin)',
+      role: 'ADMIN',
+      bpcCode: '6.2',
+      action: 'Khôi phục ma trận RBAC mặc định',
+      detail: 'Quản trị viên giữ toàn quyền; 4 chức năng Bác sĩ về cấu hình mặc định',
+    });
+
+    notifyStorageUpdated();
+    showToast('Đã khôi phục cấu hình ma trận phân quyền RBAC mặc định.');
   };
 
   // --- XỬ LÝ SAO LƯU BACKUP THỦ CÔNG (6.5) ---
@@ -660,10 +907,47 @@ export default function AdminSystemDashboard() {
 
       {/* ================= TAB 2: PHÂN QUYỀN RBAC (6.2) ================= */}
       {activeTab === 'rbac' && (
-        <div className="rounded-2xl border border-slate-700 bg-slate-800 p-6 shadow-sm space-y-4">
-          <div>
-            <h3 className="text-sm font-bold text-white">Ma Trận Phân Quyền Truy Cập (RBAC Matrix)</h3>
-            <p className="text-xs text-slate-400 mt-0.5">Xác định rõ quyền hạn thao tác của từng nhóm người dùng trên các phân hệ hệ thống.</p>
+        <div className="rounded-2xl border border-slate-700 bg-slate-800 p-6 shadow-sm space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-700 pb-4">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Ma Trận Phân Quyền Truy Cập (RBAC Matrix)
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Quản trị viên có <strong className="text-purple-400">đầy đủ tất cả chức năng</strong>. Cột <strong className="text-emerald-400">Bác sĩ</strong> chỉ cho phép tích chọn bật/tắt trên <strong className="text-white">4 chức năng chuyên môn</strong> để Bác sĩ hoạt động.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="rounded-xl bg-slate-900 border border-slate-700 px-3 py-1.5 text-slate-300 font-semibold">
+                Chức năng Bác sĩ bật:{' '}
+                <strong className="text-emerald-400">
+                  {enabledDoctorCount}/{selectableDoctorRows.length}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => handleSetSelectableDoctorPermissions(true)}
+                className="rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 px-3 py-1.5 font-bold text-emerald-300 cursor-pointer"
+              >
+                Bật 4 chức năng BS
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetSelectableDoctorPermissions(false)}
+                className="rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 px-3 py-1.5 font-bold text-rose-300 cursor-pointer"
+              >
+                Tắt 4 chức năng BS
+              </button>
+              <button
+                type="button"
+                onClick={handleResetRbacDefault}
+                className="inline-flex items-center gap-1 rounded-xl bg-slate-900 hover:bg-slate-700 border border-slate-600 px-3 py-1.5 font-semibold text-slate-300 cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Mặc định</span>
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -671,29 +955,82 @@ export default function AdminSystemDashboard() {
               <thead className="bg-slate-900 text-slate-400 font-bold uppercase border-b border-slate-700">
                 <tr>
                   <th className="p-3.5">Chức Năng / Phân Hệ Hệ Thống</th>
-                  <th className="p-3.5 text-center">Bác Sĩ</th>
+                  <th className="p-3.5 text-center">
+                    <div className="text-emerald-400">Bác Sĩ</div>
+                    <div className="text-[10px] font-normal normal-case text-slate-400">
+                      (Chỉ 4 chức năng tích chọn)
+                    </div>
+                  </th>
                   <th className="p-3.5 text-center">Y Tế</th>
                   <th className="p-3.5 text-center">Bệnh Nhân</th>
-                  <th className="p-3.5 text-center">Quản Trị Viên</th>
+                  <th className="p-3.5 text-center">
+                    <div className="text-purple-400">Quản Trị Viên</div>
+                    <div className="text-[10px] font-normal normal-case text-slate-400">
+                      (Tất cả chức năng)
+                    </div>
+                  </th>
                   <th className="p-3.5">Ghi Chú Nghiệp Vụ</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-700">
-                {RBAC_MATRIX.map((item, idx) => (
-                  <tr key={idx} className="hover:bg-slate-700/50">
+                {rbacMatrix.map((item) => (
+                  <tr key={item.id} className="hover:bg-slate-700/50 transition-colors">
                     <td className="p-3.5 font-semibold text-white">{item.module}</td>
+
                     <td className="p-3.5 text-center">
-                      {item.doctor ? <span className="text-emerald-400 font-bold text-base">✓</span> : <span className="text-slate-600">-</span>}
+                      {item.doctorSelectable ? (
+                        <label className="inline-flex items-center justify-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={item.doctor}
+                            onChange={() => handleToggleDoctorPermission(item.id)}
+                            aria-label={`Cho phép bác sĩ: ${item.module}`}
+                            className="h-4 w-4 rounded border-slate-500 bg-slate-900 text-emerald-500 focus:ring-emerald-500 cursor-pointer"
+                          />
+                          <span
+                            className={`text-[11px] font-bold ${
+                              item.doctor ? 'text-emerald-400' : 'text-slate-500'
+                            }`}
+                          >
+                            {item.doctor ? 'Cho phép' : 'Không cho phép'}
+                          </span>
+                        </label>
+                      ) : (
+                        <span
+                          className="text-slate-600 font-bold"
+                          title="Không nằm trong 4 chức năng tích chọn của Bác sĩ"
+                        >
+                          -
+                        </span>
+                      )}
                     </td>
+
                     <td className="p-3.5 text-center">
-                      {item.nurse ? <span className="text-emerald-400 font-bold text-base">✓</span> : <span className="text-slate-600">-</span>}
+                      {item.nurse ? (
+                        <span className="text-emerald-400 font-bold text-base">✓</span>
+                      ) : (
+                        <span className="text-slate-600">-</span>
+                      )}
                     </td>
+
                     <td className="p-3.5 text-center">
-                      {item.patient ? <span className="text-emerald-400 font-bold text-base">✓</span> : <span className="text-slate-600">-</span>}
+                      {item.patient ? (
+                        <span className="text-emerald-400 font-bold text-base">✓</span>
+                      ) : (
+                        <span className="text-slate-600">-</span>
+                      )}
                     </td>
+
                     <td className="p-3.5 text-center">
-                      {item.admin ? <span className="text-emerald-400 font-bold text-base">✓</span> : <span className="text-slate-600">-</span>}
+                      <span
+                        title="Quản trị viên có toàn quyền quản lý"
+                        className="inline-flex items-center gap-1 rounded-full bg-purple-950/80 border border-purple-700/60 px-2.5 py-0.5 text-[11px] font-bold text-purple-300"
+                      >
+                        <span>✓</span>
+                        <span>Toàn quyền</span>
+                      </span>
                     </td>
+
                     <td className="p-3.5 text-slate-400 italic">{item.note}</td>
                   </tr>
                 ))}
