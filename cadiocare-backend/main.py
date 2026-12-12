@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 from typing import Annotated, Any, Dict, List, Optional
@@ -5,7 +6,7 @@ from typing import Annotated, Any, Dict, List, Optional
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, inspect, or_, text
 from sqlalchemy.orm import Session
 
 # Import cấu hình database và models của nhóm
@@ -18,12 +19,14 @@ from auth import (
 from database import engine, get_db
 from models import Appointment, Base, MedicalTemplate, Patient, User
 
-# Khởi tạo tự động các bảng trong Database khi chạy app
-Base.metadata.create_all(bind=engine)
 
+def init_database() -> None:
+    """Khởi tạo các bảng và tự động bổ sung cột còn thiếu cho bảng users."""
+    Base.metadata.create_all(bind=engine)
+    Patient.__table__.create(bind=engine, checkfirst=True)
+    Appointment.__table__.create(bind=engine, checkfirst=True)
+    MedicalTemplate.__table__.create(bind=engine, checkfirst=True)
 
-def ensure_user_columns() -> None:
-    """Tự động bổ sung cột còn thiếu cho bảng users nếu bảng đã tồn tại từ trước."""
     desired_columns = {
         "full_name": "VARCHAR(120)",
         "department_or_code": "VARCHAR(120)",
@@ -32,56 +35,28 @@ def ensure_user_columns() -> None:
         "status": "VARCHAR(30) DEFAULT 'Hoạt động'",
     }
     try:
-        with engine.begin() as conn:
-            dialect = engine.dialect.name
-            if dialect == "sqlite":
-                rows = conn.execute(text("PRAGMA table_info(users)")).fetchall()
-                existing = {row[1] for row in rows}
+        inspector = inspect(engine)
+        if "users" in inspector.get_table_names():
+            existing = {col["name"] for col in inspector.get_columns("users")}
+            with engine.begin() as conn:
                 for col_name, col_type in desired_columns.items():
                     if col_name not in existing:
                         conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}"))
-            elif dialect == "postgresql":
-                for col_name, col_type in desired_columns.items():
-                    conn.execute(
-                        text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
-                    )
     except Exception as exc:
         print(f"[DB MIGRATION WARNING] {exc}")
 
 
-def ensure_patient_table() -> None:
-    """Đảm bảo bảng patients luôn tồn tại nếu chưa được tạo."""
-    try:
-        Patient.__table__.create(bind=engine, checkfirst=True)
-    except Exception as exc:
-        print(f"[PATIENT TABLE WARNING] {exc}")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_database()
+    yield
 
-
-def ensure_appointment_table() -> None:
-    """Đảm bảo bảng appointments luôn tồn tại nếu chưa được tạo."""
-    try:
-        Appointment.__table__.create(bind=engine, checkfirst=True)
-    except Exception as exc:
-        print(f"[APPOINTMENT TABLE WARNING] {exc}")
-
-
-def ensure_medical_template_table() -> None:
-    """Đảm bảo bảng medical_templates luôn tồn tại nếu chưa được tạo."""
-    try:
-        MedicalTemplate.__table__.create(bind=engine, checkfirst=True)
-    except Exception as exc:
-        print(f"[MEDICAL TEMPLATE TABLE WARNING] {exc}")
-
-
-ensure_user_columns()
-ensure_patient_table()
-ensure_appointment_table()
-ensure_medical_template_table()
 
 app = FastAPI(
     title="CADIOCARE Backend API",
     description="Hệ thống Quản lý & Giám sát Bệnh nhân Suy tim - Bệnh viện Hữu Nghị",
-    version="2.7.2",
+    version="2.7.3",
+    lifespan=lifespan,
 )
 
 # Cấu hình CORS để cho phép Frontend (Vercel & Localhost) gọi API thành công tuyệt đối
@@ -92,6 +67,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/", summary="Kiểm tra trạng thái hoạt động của server")
+@app.get("/health", summary="Health check cho Render")
+def health_check():
+    return {
+        "status": "ok",
+        "service": "CADIOCARE Backend API",
+        "version": "2.7.3",
+    }
 
 
 def serialize_user(u: User) -> Dict[str, Any]:
